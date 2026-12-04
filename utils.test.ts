@@ -382,4 +382,19 @@ describe('normalizeURL', () => {
   test('throws on invalid URL', () => {
     expect(() => normalizeURL('http://')).toThrow('Invalid URL: http://')
   })
+
+  test('throws when the parsed URL does not read back', () => {
+    // some Node versions (ada 3.2 to 3.4) write a host they cannot parse again, and abort on the next set
+    const RealURL = URL
+    global.URL = class extends RealURL {
+      get href() {
+        return 'https://['
+      }
+    }
+    try {
+      expect(() => normalizeURL('wss://example.com')).toThrow('Invalid URL: wss://example.com')
+    } finally {
+      global.URL = RealURL
+    }
+  })
 })
