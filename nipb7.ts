@@ -361,6 +361,7 @@ export function getServersFromServerListEvent(event: { tags: string[][] }): URL[
     if (tag[0] === 'server' && tag[1]) {
       try {
         const url = new URL(tag[1])
+        new URL(url.href) // throws if the host does not parse again, before a part is set
         url.pathname = '/'
         servers.push(url)
       } catch {}
@@ -467,6 +468,7 @@ export type ListOptions = {
 
 export async function listBlobs(server: string, pubkey: string, opts?: ListOptions): Promise<BlobDescriptor[]> {
   const url = new URL('/list/' + pubkey, server)
+  new URL(url.href) // throws if the host does not parse again, before a part is set
   if (opts?.cursor) url.searchParams.append('cursor', opts.cursor)
   if (opts?.limit) url.searchParams.append('limit', String(opts.limit))
   if (opts?.since) url.searchParams.append('since', String(opts.since))
