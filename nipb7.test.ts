@@ -1,5 +1,5 @@
 import { describe, expect, it, test } from 'bun:test'
-import { BlossomClient, getHashFromURL } from './nipb7.ts'
+import { BlossomClient, getHashFromURL, getServersFromServerListEvent, listBlobs } from './nipb7.ts'
 import { sha256 } from '@noble/hashes/sha2.js'
 import { bytesToHex } from './utils.ts'
 import { PlainKeySigner } from './signer.ts'
@@ -55,6 +55,47 @@ test('blossom', async () => {
 })
 
 const VALID_HASH = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
+
+describe('URL read-back failures', () => {
+  it('skips a server whose parsed URL does not read back', () => {
+    const RealURL = URL
+    global.URL = class extends RealURL {
+      get href() {
+        return 'https://['
+      }
+    }
+    try {
+      expect(getServersFromServerListEvent({ tags: [['server', 'https://😀xn-']] })).toEqual([])
+    } finally {
+      global.URL = RealURL
+    }
+  })
+
+  it('rejects listBlobs before fetching when the parsed URL does not read back', async () => {
+    const RealURL = URL
+    const realFetch = global.fetch
+    let fetched = false
+    global.URL = class extends RealURL {
+      get href() {
+        return 'https://['
+      }
+    }
+    global.fetch = Object.assign(
+      async () => {
+        fetched = true
+        return new Response('[]')
+      },
+      { preconnect: realFetch.preconnect },
+    )
+    try {
+      await expect(listBlobs('https://😀xn-', VALID_HASH, { cursor: 'next' })).rejects.toThrow()
+      expect(fetched).toBeFalse()
+    } finally {
+      global.URL = RealURL
+      global.fetch = realFetch
+    }
+  })
+})
 
 describe('getHashFromURL', () => {
   it('extracts hash from plain URL string', () => {
