@@ -41,3 +41,19 @@ test('validate github claim when the proof has more than the verification text',
     ),
   ).toBe(false)
 })
+
+test('reject a github claim whose username or proof points at another gist', async () => {
+  const npub = 'npub12262qa4uhw7u8gdwlgmntqtv7aye8vdcmvszkqwgs0zchel6mz7s6cgrkj'
+  useFetchImplementation(async (url: string) => ({
+    async text() {
+      // fetch() resolves `..` in the path the same way
+      return new URL(url).href === 'https://gist.github.com/semisol/9721ce4ee4fceb91c9711ca2a6c9a5ab/raw'
+        ? `Verifying that I control the following Nostr public key: ${npub}\n`
+        : '404: Not Found'
+    },
+  }))
+
+  expect(await validateGithub(npub, 'semisol', '9721ce4ee4fceb91c9711ca2a6c9a5ab')).toBe(true)
+  expect(await validateGithub(npub, 'alice', 'x/../../semisol/9721ce4ee4fceb91c9711ca2a6c9a5ab')).toBe(false)
+  expect(await validateGithub(npub, '..', 'semisol/9721ce4ee4fceb91c9711ca2a6c9a5ab')).toBe(false)
+})

@@ -12,6 +12,8 @@ export function useFetchImplementation(fetchImplementation: any) {
 
 export async function validateGithub(pubkey: string, username: string, proof: string): Promise<boolean> {
   if (!NostrTypeGuard.isNPub(pubkey)) return false
+  // only a plain username and gist id, so `/` or `..` in a claim can't point the fetch at another user's gist
+  if (!/^[\w-]+$/.test(username) || !/^[\da-f]+$/i.test(proof)) return false
 
   try {
     let res = await (await _fetch(`https://gist.github.com/${username}/${proof}/raw`)).text()
