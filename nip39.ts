@@ -1,3 +1,5 @@
+import { NostrTypeGuard } from './nip19.ts'
+
 var _fetch: any
 
 try {
@@ -9,9 +11,12 @@ export function useFetchImplementation(fetchImplementation: any) {
 }
 
 export async function validateGithub(pubkey: string, username: string, proof: string): Promise<boolean> {
+  if (!NostrTypeGuard.isNPub(pubkey)) return false
+
   try {
     let res = await (await _fetch(`https://gist.github.com/${username}/${proof}/raw`)).text()
-    return res === `Verifying that I control the following Nostr public key: ${pubkey}`
+    // NIP-39 says to accept any proof that contains the npub, so a trailing newline or older text is fine
+    return res.includes(pubkey)
   } catch (_) {
     return false
   }
