@@ -16,14 +16,20 @@ export function useWebSocketImplementation(websocketImplementation: any) {
 export class Relay extends AbstractRelay {
   constructor(
     url: string,
-    options?: Pick<AbstractRelayConstructorOptions, 'enablePing' | 'enableReconnect' | 'idleTimeout'>,
+    options?: Pick<
+      AbstractRelayConstructorOptions,
+      'enablePing' | 'enableReconnect' | 'idleTimeout' | 'pingFrequency' | 'pingTimeout'
+    >,
   ) {
     super(url, { verifyEvent, websocketImplementation: _WebSocket, ...options })
   }
 
   static async connect(
     url: string,
-    options?: Pick<AbstractRelayConstructorOptions, 'enablePing' | 'enableReconnect' | 'idleTimeout'> &
+    options?: Pick<
+      AbstractRelayConstructorOptions,
+      'enablePing' | 'enableReconnect' | 'idleTimeout' | 'pingFrequency' | 'pingTimeout'
+    > &
       Parameters<AbstractRelay['connect']>[0],
   ): Promise<Relay> {
     const relay = new Relay(url, options)
