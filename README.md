@@ -44,15 +44,12 @@ let backToBytes = hexToBytes(skHex)
 ```js
 import { finalizeEvent, verifyEvent } from '@nostr/tools/pure'
 
-let event = finalizeEvent(
-  {
-    kind: 1,
-    created_at: Math.floor(Date.now() / 1000),
-    tags: [],
-    content: 'hello',
-  },
-  sk,
-)
+let event = finalizeEvent({
+  kind: 1,
+  created_at: Math.floor(Date.now() / 1000),
+  tags: [],
+  content: 'hello',
+}, sk)
 
 let isGood = verifyEvent(event)
 ```
@@ -70,18 +67,24 @@ const pool = new SimplePool()
 const relays = ['wss://relay.example.com', 'wss://relay.example2.com']
 
 // let's query for one event that exists
-const event = pool.get(relays, {
-  ids: ['d7dd5eb3ab747e16f8d0212d53032ea2a7cadef53837e5a6c66d42849fcb9027'],
-})
+const event = pool.get(
+  relays,
+  {
+    ids: ['d7dd5eb3ab747e16f8d0212d53032ea2a7cadef53837e5a6c66d42849fcb9027'],
+  },
+)
 if (event) {
   console.log('it exists indeed on this relay:', event)
 }
 
 // let's query for more than one event that exists
-const events = pool.querySync(relays, {
-  kinds: [1],
-  limit: 10,
-})
+const events = pool.querySync(
+  relays,
+  {
+    kinds: [1],
+    limit: 10
+  },
+)
 if (events) {
   console.log('it exists indeed on this relay:', events)
 }
@@ -99,8 +102,8 @@ pool.subscribe(
   {
     onevent(event) {
       console.log('got event:', event)
-    },
-  },
+    }
+  }
 )
 
 let eventTemplate = {
@@ -170,12 +173,14 @@ import { SimplePool } from '@nostr/tools/pool'
 
 const pool = new SimplePool()
 
-pool.subscribeMany(['wss://myrelay.com'], [{ '#t': ['restricted'] }], {
-  onevent(event) {
-    console.log('got event:', event)
-  },
-  onauth: eventTemplate => window.nostr.signEvent(eventTemplate),
-})
+pool.subscribeMany(
+  ['wss://myrelay.com'],
+  [{ '#t': ['restricted'] }],
+  {
+    onevent(event) { console.log('got event:', event) },
+    onauth: (eventTemplate) => window.nostr.signEvent(eventTemplate),
+  }
+)
 ```
 
 **Using `Relay` directly:**
@@ -290,14 +295,13 @@ const event = await bunker.signEvent({
   kind: 1,
   created_at: Math.floor(Date.now() / 1000),
   tags: [],
-  content: 'Hello from bunker!',
+  content: 'Hello from bunker!'
 })
 
 // cleanup
 await signer.close()
 pool.close([])
 ```
-
 > **Note on Reconnecting:** Once a connection has been successfully established and the `BunkerPointer` is stored, you do **not** need to call `await bunker.connect()` on subsequent sessions.
 
 ### Method 2: Using a Client-generated URI (`nostrconnect://`)
@@ -318,7 +322,7 @@ const connectionUri = createNostrConnectURI({
   clientPubkey,
   relays: ['wss://relay.damus.io', 'wss://relay.primal.net'],
   secret: 'a-random-secret-string', // A secret to verify the bunker's response
-  name: 'My Awesome App',
+  name: 'My Awesome App'
 })
 
 // wait for the bunker to connect
@@ -331,14 +335,13 @@ const event = await signer.signEvent({
   kind: 1,
   created_at: Math.floor(Date.now() / 1000),
   tags: [],
-  content: 'Hello from a client-initiated connection!',
+  content: 'Hello from a client-initiated connection!'
 })
 
 // cleanup
 await signer.close()
 pool.close([])
 ```
-
 > **Note on Persistence:** This method is ideal for the initial sign-in. To allow users to stay logged in across sessions, you should store the connection details and use `Method 1` for subsequent reconnections.
 
 ### Parsing thread from any note based on NIP-10
@@ -444,7 +447,6 @@ Lookups have a 40-second whole-resolution deadline by default, covering connecti
 Both modules traverse [ifa-0001](https://github.com/namecoin/proposals/blob/master/ifa-0001.md) `import` references, ncdns `delegate` targets, default maps, and DNS-ordered subdomain `map` paths. Direct items win, then the first import; a delegate exclusively replaces its local record. Only the selected map branch is evaluated. Failed or malformed references, cycles, and exhausted bounds fail closed (return `null`) instead of falling back to a local pubkey. Each resolution is limited to 16 backend lookups and a combined reference/map depth of 16, with lookup memoization for diamond-shaped references.
 
 ### Including NIP-07 types
-
 ```js
 import type { WindowNostr } from '@nostr/tools/nip07'
 
