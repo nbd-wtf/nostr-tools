@@ -405,6 +405,47 @@ import { useFetchImplementation } from '@nostr/tools/nip05'
 useFetchImplementation(require('node-fetch'))
 ```
 
+### Resolving `.bit` (Namecoin) NIP-05 addresses
+
+The `nip05namecoin` module resolves identifiers rooted in the Namecoin blockchain — `alice@example.bit`, `example.bit`, `www.example.bit`, `d/example`, or `id/alice` — by querying a public ElectrumX server over WSS. Its API mirrors `nip05` so you can chain them:
+
+```js
+import * as namecoin from '@nostr/tools/nip05namecoin'
+import * as nip05 from '@nostr/tools/nip05'
+
+async function resolve(input) {
+  return namecoin.isValidIdentifier(input) ? await namecoin.queryProfile(input) : await nip05.queryProfile(input)
+}
+
+await resolve('testls.bit')
+// → { pubkey: '460c25e682fda7832b52d1f22d3d22b3176d972f60dcdc3212ed8c92ef85065c' }
+```
+
+The default list includes CA-validated `testls.space` endpoints that work in browsers, plus a self-signed `nmc2.bitcoins.sk` endpoint that requires a pinned transport.
+
+In Node the easier path is the companion `nip05namecoin-node` module. It uses normal public-CA validation where available and ships the self-signed operator's certificate for per-host SHA-256 fingerprint verification:
+
+```js
+import { queryProfile, install } from '@nostr/tools/nip05namecoin-node'
+
+await install() // once at startup
+
+await queryProfile('testls.bit')
+// → { pubkey: '460c25e682fda7832b52d1f22d3d22b3176d972f60dcdc3212ed8c92ef85065c' }
+```
+
+The `ws` package is an optional peer dependency — install it only if you plan to use the Node module:
+
+```bash
+npm install ws
+```
+
+The Node module refuses to connect to hostnames without an explicit public-CA or per-host pin policy; see its docstring for how to register a private ElectrumX server.
+
+Lookups have a 40-second whole-resolution deadline by default, covering connection attempts, server fallback, and imported names. Pass a third `timeoutMs` argument to `queryProfile` to tune it. A stalled server is hedged after 1.5 seconds; failed servers hand over immediately, and losing sockets are closed. A fast negative answer waits briefly for already-running servers so a slower positive record can win. Both `NAME_UPDATE` and `NAME_FIRSTUPDATE` outputs are supported.
+
+Both modules traverse [ifa-0001](https://github.com/namecoin/proposals/blob/master/ifa-0001.md) `import` references, ncdns `delegate` targets, default maps, and DNS-ordered subdomain `map` paths. Direct items win, then the first import; a delegate exclusively replaces its local record. Only the selected map branch is evaluated. Failed or malformed references, cycles, and exhausted bounds fail closed (return `null`) instead of falling back to a local pubkey. Each resolution is limited to 16 backend lookups and a combined reference/map depth of 16, with lookup memoization for diamond-shaped references.
+
 ### Including NIP-07 types
 ```js
 import type { WindowNostr } from '@nostr/tools/nip07'
