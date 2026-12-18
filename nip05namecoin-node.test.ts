@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto'
 import {
   verifyFingerprint,
   PINNED_SHA256_FINGERPRINTS,
+  PINNED_CERTIFICATES_PEM,
   ALLOWED_HOSTNAMES,
   CA_TRUSTED_HOSTNAMES,
   installPinnedWebSocket,
@@ -39,22 +40,14 @@ test('verifyFingerprint accepts pinned fingerprint via fingerprint256 field (col
   expect(verifyFingerprint({ fingerprint256: colonized })).toBeTrue()
 })
 
-test('verifyFingerprint accepts pinned fingerprint via raw DER bytes', () => {
-  // Build a synthetic cert.raw whose sha256 is in the pinned list by
-  // brute-forcing a preimage? No: just swap pinned-ness. Instead,
-  // we reverse the check: compute the sha256 of some bytes and
-  // verify that if that digest happens to be one of the pinned
-  // values, the function accepts; otherwise we stuff a pinned
-  // fingerprint via fingerprint256 and also provide raw bytes to
-  // make sure fingerprint256 wins.
+test('verifyFingerprint accepts the shipped certificate via raw DER bytes', () => {
   const pinned = PINNED_SHA256_FINGERPRINTS[0]
-  const notPinnedBytes = new Uint8Array([1, 2, 3, 4])
-  const sha = createHash('sha256').update(notPinnedBytes).digest('hex')
-  // Not pinned via raw alone:
-  expect(verifyFingerprint({ raw: notPinnedBytes })).toBe(PINNED_SHA256_FINGERPRINTS.includes(sha))
+  const der = Buffer.from(PINNED_CERTIFICATES_PEM[0].replace(/-----[^-]+-----|\s/g, ''), 'base64')
+  expect(createHash('sha256').update(der).digest('hex')).toBe(pinned)
+  expect(verifyFingerprint({ raw: der })).toBeTrue()
 
   // fingerprint256 takes precedence even when raw is provided:
-  expect(verifyFingerprint({ raw: notPinnedBytes, fingerprint256: pinned })).toBeTrue()
+  expect(verifyFingerprint({ raw: new Uint8Array([1, 2, 3, 4]), fingerprint256: pinned })).toBeTrue()
 })
 
 test('verifyFingerprint rejects unknown fingerprint', () => {

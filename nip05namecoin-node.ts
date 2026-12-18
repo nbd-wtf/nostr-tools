@@ -38,6 +38,9 @@
  *     | tr -d : | awk -F= '{print tolower($2)}'
  */
 
+import { sha256 } from '@noble/hashes/sha2.js'
+import { bytesToHex } from '@noble/hashes/utils.js'
+
 import {
   useWebSocketImplementation,
   queryProfile as coreQueryProfile,
@@ -287,7 +290,10 @@ function getCreateRequire(): any {
     const nodeRequire = new Function('return require')()
     if (typeof nodeRequire !== 'function') return null
     const mod = nodeRequire('node:module') as typeof import('node:module')
-    return mod.createRequire(import.meta.url)
+    // esbuild's CJS output replaces import.meta with an empty object.
+    // Use the real CJS filename there and import.meta.url in native ESM.
+    const base = typeof import.meta.url === 'string' ? import.meta.url : __filename
+    return mod.createRequire(base)
   } catch {
     return null
   }
@@ -311,15 +317,9 @@ function normalizeFingerprint(cert: { raw?: Uint8Array; fingerprint256?: string 
     return cert.fingerprint256.replace(/:/g, '').toLowerCase()
   }
   if (cert && cert.raw instanceof Uint8Array && cert.raw.length > 0) {
-    try {
-      // Lazy so this file can stay importable under bundlers that
-      // strip node:crypto out.
-      // eslint-disable-next-line @typescript-eslint/no-var-requires
-      const { createHash } = require('node:crypto') as typeof import('node:crypto')
-      return createHash('sha256').update(cert.raw).digest('hex').toLowerCase()
-    } catch {
-      return null
-    }
+    // Use the already-required noble dependency so raw-DER verification
+    // works identically in native ESM, CJS, Bun, and bundled output.
+    return bytesToHex(sha256(cert.raw))
   }
   return null
 }
