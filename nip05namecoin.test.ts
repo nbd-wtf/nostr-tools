@@ -243,6 +243,7 @@ function startFakeElectrumX(
   buildScript: (name: string, value: string) => string = buildNameUpdateHex,
   historyDelayMs = 0,
   historyEmpty = false,
+  headerError = false,
 ) {
   const url = `wss://mock-electrumx.example:${port}`
   const server = new Server(url)
@@ -280,7 +281,11 @@ function startFakeElectrumX(
           result = { height: pickHeight + 10, hex: '' }
           break
       }
-      const response = JSON.stringify({ jsonrpc: '2.0', id, result })
+      const response = JSON.stringify(
+        method === 'blockchain.headers.subscribe' && headerError
+          ? { jsonrpc: '2.0', id, error: { code: 1, message: 'headers unavailable' } }
+          : { jsonrpc: '2.0', id, result },
+      )
       if (method === 'blockchain.scripthash.get_history' && historyDelayMs > 0) {
         setTimeout(() => socket.send(response), historyDelayMs)
       } else {
@@ -322,6 +327,35 @@ test('queryProfile: resolves a NAME_FIRSTUPDATE record and verifies pubkey case-
     expect(await isValid(pk.toUpperCase(), 'firstupdate.bit', servers)).toBeTrue()
   } finally {
     fake.stop()
+  }
+})
+
+test('queryProfile: a missing block height fails closed and falls back', async () => {
+  const stalePk = 'a'.repeat(64)
+  const livePk = 'b'.repeat(64)
+  const name = 'd/heightcheck'
+  const stalePort = 51016
+  const livePort = 51017
+  const stale = startFakeElectrumX(
+    stalePort,
+    name,
+    JSON.stringify({ nostr: stalePk }),
+    800_000,
+    buildNameUpdateHex,
+    0,
+    false,
+    true,
+  )
+  const live = startFakeElectrumX(livePort, name, JSON.stringify({ nostr: livePk }))
+  const staleServer = [{ host: 'mock-electrumx.example', port: stalePort }]
+  try {
+    expect(await queryProfile('heightcheck.bit', staleServer)).toBeNull()
+    expect(
+      await queryProfile('heightcheck.bit', [...staleServer, { host: 'mock-electrumx.example', port: livePort }]),
+    ).toEqual({ pubkey: livePk })
+  } finally {
+    stale.stop()
+    live.stop()
   }
 })
 

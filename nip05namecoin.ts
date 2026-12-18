@@ -438,19 +438,18 @@ async function nameShow(
       signal,
     )
 
-    // 4. Get current block height for expiry check.
-    let currentHeight = 0
-    try {
-      const header = await withDeadline(
-        rpc.call<{ height?: number }>('blockchain.headers.subscribe', []),
-        deadline,
-        signal,
-      )
-      if (header && typeof header.height === 'number') currentHeight = header.height
-    } catch (error) {
-      if (error instanceof LookupTimeoutError || error instanceof LookupCancelledError) throw error
-      // Non-fatal: just skip the expiry check.
+    // 4. Get current block height for expiry check. Without a valid height
+    // we cannot distinguish a live name from an expired one, so fail closed
+    // and let the hedged resolver try another server.
+    const header = await withDeadline(
+      rpc.call<{ height?: number }>('blockchain.headers.subscribe', []),
+      deadline,
+      signal,
+    )
+    if (!header || typeof header.height !== 'number' || !Number.isSafeInteger(header.height) || header.height < 0) {
+      throw new Error('ElectrumX returned an invalid block height')
     }
+    const currentHeight = header.height
 
     if (currentHeight > 0 && latest.height > 0 && currentHeight - latest.height >= NAME_EXPIRE_DEPTH) {
       throw new NameMissError()
