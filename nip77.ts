@@ -5,7 +5,7 @@ import { sha256 } from '@noble/hashes/sha2.js'
 
 // Negentropy implementation by Doug Hoyte, ported from https://github.com/hoytech/negentropy
 //
-// Copyright (c) 2023 Doug Hoyte
+// Copyright © 2023 Doug Hoyte
 //
 // Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
 // documentation files (the "Software"), to deal in the Software without restriction, including without limitation
@@ -289,7 +289,6 @@ export class Negentropy {
   frameSizeLimit: number
   lastTimestampIn: number
   lastTimestampOut: number
-  isInitiator: boolean = false
 
   constructor(storage: NegentropyStorageVector, frameSizeLimit: number = 60_000) {
     if (frameSizeLimit < 4096) throw Error('frameSizeLimit too small')
@@ -306,8 +305,6 @@ export class Negentropy {
   }
 
   initiate(): string {
-    this.isInitiator = true
-
     let output = new WrappedBuffer()
     output.extend(new Uint8Array([PROTOCOL_VERSION]))
     this.splitRange(0, this.storage.size(), this._bound(Number.MAX_VALUE), output)
@@ -315,10 +312,23 @@ export class Negentropy {
   }
 
   reconcile(queryMsg: string, onhave?: (id: string) => void, onneed?: (id: string) => void): string | null {
-    const query = new WrappedBuffer(hexToBytes(queryMsg))
+    const reply = this.reconcileMessage(queryMsg, true, onhave, onneed)
+    // A version byte alone means the initiator has no more work.
+    return reply.length === 2 ? null : reply
+  }
 
-    // a caller that asks for have/need results acts as the initiator, even if it built the opening message elsewhere
-    const isInitiator = this.isInitiator || onhave !== undefined || onneed !== undefined
+  /** Answer a peer as the responder, even when only the version byte remains. */
+  respond(queryMsg: string): string {
+    return this.reconcileMessage(queryMsg, false)
+  }
+
+  private reconcileMessage(
+    queryMsg: string,
+    isInitiator: boolean,
+    onhave?: (id: string) => void,
+    onneed?: (id: string) => void,
+  ): string {
+    const query = new WrappedBuffer(hexToBytes(queryMsg))
 
     this.lastTimestampIn = this.lastTimestampOut = 0 // reset for each message
 
@@ -373,36 +383,31 @@ export class Negentropy {
       } else if (mode === Mode.IdList) {
         let numIds = decodeVarInt(query)
 
-        let theirElems: { [key: string]: Uint8Array } = {} // stringified Uint8Array -> original Uint8Array (or hex)
-        for (let i = 0; i < numIds; i++) {
-          let e = getBytes(query, ID_SIZE)
-          theirElems[bytesToHex(e)] = e
-        }
-
         if (isInitiator) {
+          const theirElems = new Set<string>()
+          for (let i = 0; i < numIds; i++) {
+            theirElems.add(bytesToHex(getBytes(query, ID_SIZE)))
+          }
           skip = true
           this.storage.iterate(lower, upper, item => {
-            let k = item.id
-            const id = bytesToHex(k)
+            const id = bytesToHex(item.id)
 
-            if (!theirElems[id]) {
+            if (!theirElems.delete(id)) {
               // ID exists on our side, but not their side
               onhave?.(id)
-            } else {
-              // ID exists on both sides
-              delete theirElems[bytesToHex(k)]
             }
 
             return true
           })
 
           if (onneed) {
-            for (let v of Object.values(theirElems)) {
+            for (const id of theirElems) {
               // ID exists on their side, but not our side
-              onneed(bytesToHex(v))
+              onneed(id)
             }
           }
         } else {
+          getBytes(query, numIds * ID_SIZE)
           // as the responder, send back all our IDs in this range so the initiator can compute the difference
           doSkip()
 
@@ -453,8 +458,7 @@ export class Negentropy {
       prevBound = currBound
     }
 
-    // the initiator is done when it has nothing left to send; the responder always answers
-    return fullOutput.length === 1 && isInitiator ? null : bytesToHex(fullOutput.unwrap())
+    return bytesToHex(fullOutput.unwrap())
   }
 
   splitRange(lower: number, upper: number, upperBound: { timestamp: number; id: Uint8Array }, o: WrappedBuffer) {

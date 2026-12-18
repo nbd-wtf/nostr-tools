@@ -16,7 +16,7 @@ function startNegentropyRelay(url: string, events: NostrEvent[]): Server {
   server.on('connection', (socket: any) => {
     const negs: { [subId: string]: Negentropy } = {}
     const reply = (subId: string, neg: Negentropy, msg: string) => {
-      socket.send(JSON.stringify(['NEG-MSG', subId, neg.reconcile(msg)]))
+      socket.send(JSON.stringify(['NEG-MSG', subId, neg.respond(msg)]))
     }
 
     socket.on('message', (message: string) => {
@@ -76,10 +76,9 @@ function reconcileInMemory(
   let msg: string | null = client.initiate()
   while (msg !== null) {
     rounds++
-    const response = server.reconcile(msg)
-    expect(response).not.toBeNull()
+    const response = server.respond(msg)
     msg = client.reconcile(
-      response!,
+      response,
       id => have.push(id),
       id => need.push(id),
     )
@@ -131,11 +130,27 @@ describe('Negentropy', () => {
     const client = new Negentropy(makeStorage('client', 0), 4096)
     const server = new Negentropy(makeStorage('server', 1), 4096)
 
-    const reply = server.reconcile(client.initiate())
+    const reply = server.respond(client.initiate())
 
-    // the reply ends with the infinity bound, fingerprint mode and the fingerprint of the server's items from the last
-    // IdList it wrote ([114, 150)), the same bytes the reference implementation produces
-    expect(reply?.slice(-38)).toBe('000001e7a90e8e84ac9c3d5743cc567989f7b3')
+    // Reproduced with hoytech/negentropy@fe0bb8ad4d636776e2e16c4f2369c4eae47f1b34:
+    // run FRAMESIZELIMIT=4096 test/cpp/harness for each side with the items above, then "seal".
+    // Pass the client's "initiate" output to the server. Its last 19 bytes encode the infinity bound,
+    // fingerprint mode and the fingerprint of server items [114, 150).
+    expect(reply.slice(-38)).toBe('000001e7a90e8e84ac9c3d5743cc567989f7b3')
+  })
+
+  test('reconcile without callbacks or a prior initiate still terminates', () => {
+    const storage = new NegentropyStorageVector()
+    storage.seal()
+    expect(new Negentropy(storage).reconcile('61')).toBeNull()
+  })
+
+  test('only the responder replies with its version when the requested version is unsupported', () => {
+    const storage = new NegentropyStorageVector()
+    storage.seal()
+    const neg = new Negentropy(storage)
+    expect(neg.respond('62')).toBe('61')
+    expect(() => neg.reconcile('62')).toThrow('unsupported negentropy protocol version requested: 2')
   })
 
   test('reconcile() with callbacks acts as the initiator without initiate()', () => {
@@ -157,7 +172,7 @@ describe('Negentropy', () => {
     const have: string[] = []
     const need: string[] = []
     const next = client.reconcile(
-      server.reconcile(opening)!,
+      server.respond(opening),
       id => have.push(id),
       id => need.push(id),
     )
