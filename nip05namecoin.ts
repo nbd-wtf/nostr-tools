@@ -14,6 +14,7 @@
  *
  *   - `alice@example.bit`
  *   - `example.bit`          (uses the `_` root entry)
+ *   - `www.example.bit`      (selects `map.www` on `d/example`)
  *   - `d/example`            (domain namespace)
  *   - `id/alice`             (identity namespace)
  *   - a `nostr:` NIP-21 URI prefix is tolerated
@@ -48,7 +49,13 @@
 import { sha256 } from '@noble/hashes/sha2.js'
 import { bytesToHex } from '@noble/hashes/utils.js'
 
-import { expandImports, type NameValueFetcher } from './nip05namecoin-import.ts'
+import {
+  isValidNamecoinApex,
+  isValidNamecoinMapLabel,
+  isValidNamecoinReference,
+  resolveNamecoinRecord,
+  type JsonObject,
+} from './nip05namecoin-import.ts'
 import { ProfilePointer } from './nip19.ts'
 
 /** A pluggable WebSocket implementation. Must match the browser API. */
@@ -135,7 +142,11 @@ type ParsedIdentifier = {
   localPart: string
   /** True for `d/` names (domain + `names` map), false for `id/` names. */
   isDomain: boolean
+  /** Optional DNS-ordered path through the record's `map` tree. */
+  subdomainSelector: string
 }
+
+const LOCAL_PART_RE = /^[a-z0-9._-]+$/
 
 function parseIdentifier(raw: string): ParsedIdentifier | null {
   let input = raw.trim()
@@ -145,32 +156,52 @@ function parseIdentifier(raw: string): ParsedIdentifier | null {
   const lower = input.toLowerCase()
 
   if (lower.startsWith('d/')) {
-    return { namecoinName: lower, localPart: '_', isDomain: true }
+    if (!isValidNamecoinReference(lower)) return null
+    return { namecoinName: lower, localPart: '_', isDomain: true, subdomainSelector: '' }
   }
   if (lower.startsWith('id/')) {
-    return { namecoinName: lower, localPart: '_', isDomain: false }
+    if (
+      lower.length < 4 ||
+      lower.length > 255 ||
+      !Array.from(lower).every(char => {
+        const code = char.charCodeAt(0)
+        return code >= 33 && code <= 126
+      })
+    ) {
+      return null
+    }
+    return { namecoinName: lower, localPart: '_', isDomain: false, subdomainSelector: '' }
   }
 
-  // user@domain.bit
-  if (input.includes('@') && lower.endsWith('.bit')) {
-    const atIdx = input.indexOf('@')
-    const local = input.slice(0, atIdx).toLowerCase() || '_'
-    const domain = input
-      .slice(atIdx + 1)
-      .toLowerCase()
-      .replace(/\.bit$/, '')
-    if (!domain) return null
-    return { namecoinName: 'd/' + domain, localPart: local, isDomain: true }
+  const at = input.indexOf('@')
+  if (at >= 0) {
+    if (at !== input.lastIndexOf('@')) return null
+    const localPart = input.slice(0, at).toLowerCase() || '_'
+    if (!LOCAL_PART_RE.test(localPart)) return null
+    const host = parseBitHostname(input.slice(at + 1))
+    return host ? { ...host, localPart } : null
   }
 
-  // bare.bit
-  if (lower.endsWith('.bit')) {
-    const domain = lower.replace(/\.bit$/, '')
-    if (!domain) return null
-    return { namecoinName: 'd/' + domain, localPart: '_', isDomain: true }
-  }
+  return parseBitHostname(input)
+}
 
-  return null
+function parseBitHostname(raw: string): ParsedIdentifier | null {
+  const input = raw.trim().replace(/\.$/, '')
+  if (!input || input.length > 253) return null
+  const labels = input.toLowerCase().split('.')
+  if (labels.length < 2 || labels[labels.length - 1] !== 'bit') return null
+
+  const apex = labels[labels.length - 2]
+  if (!isValidNamecoinApex(apex)) return null
+  const subdomains = labels.slice(0, -2)
+  if (subdomains.some(label => !isValidNamecoinMapLabel(label))) return null
+
+  return {
+    namecoinName: `d/${apex}`,
+    localPart: '_',
+    isDomain: true,
+    subdomainSelector: subdomains.join('.'),
+  }
 }
 
 /**
@@ -197,28 +228,26 @@ export async function queryProfile(
   const valueJSON = await nameShowWithFallback(parsed.namecoinName, servers, deadline)
   if (!valueJSON) return null
 
-  // Parse the on-chain value, then expand any ifa-0001 `import` items
-  // by fetching the referenced names through the same server pool.
-  // Records without `"import"` short-circuit inside expandImports (no
-  // extra I/O), so this is free for the common case.
-  let parsedRoot: Record<string, unknown>
+  let parsedRoot: JsonObject
   try {
-    parsedRoot = JSON.parse(valueJSON) as Record<string, unknown>
+    const value: unknown = JSON.parse(valueJSON)
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) return null
+    parsedRoot = value as JsonObject
   } catch {
     return null
   }
-  if (typeof parsedRoot !== 'object' || parsedRoot === null) return null
 
-  const importFetcher: NameValueFetcher = async (importedName: string) => {
-    try {
-      return await nameShowWithFallback(importedName, servers, deadline)
-    } catch {
-      // Best-effort: import failures contribute nothing (matches
-      // Amethyst's NamecoinNameResolver.expandImportsIfPresent).
-      return null
-    }
+  let merged: JsonObject
+  try {
+    merged = await resolveNamecoinRecord(parsed.namecoinName, parsedRoot, parsed.subdomainSelector, importedName =>
+      nameShowWithFallback(importedName, servers, deadline),
+    )
+  } catch {
+    // Failed imports/delegates, cycles, malformed records, and exhausted
+    // traversal bounds fail closed rather than resurrecting a local key.
+    return null
   }
-  const merged = await expandImports(parsedRoot, importFetcher)
+  if (Date.now() >= deadline) return null
 
   const extracted = extractNostrFromObject(merged, parsed)
   if (!extracted) return null
@@ -597,14 +626,14 @@ export function extractNostrFromValue(
   } catch {
     return null
   }
-  if (typeof root !== 'object' || root === null) return null
+  if (typeof root !== 'object' || root === null || Array.isArray(root)) return null
   return extractNostrFromObject(root, parsed)
 }
 
 /**
  * Same as {@link extractNostrFromValue} but takes a pre-parsed object.
- * Internal: used by the resolver after expanding ifa-0001 `import`
- * chains, so we don't re-stringify and re-parse the merged record.
+ * Internal: used by the resolver after fail-closed import/delegate/map
+ * traversal, so we don't re-stringify and re-parse the selected record.
  */
 function extractNostrFromObject(
   root: Record<string, unknown>,
@@ -635,31 +664,37 @@ function extractFromDomainNamesObject(
   parsed: ParsedIdentifier,
 ): { pubkey: string; relays?: string[] } | null {
   const names = obj['names']
-  if (typeof names !== 'object' || names === null) return null
-  const namesMap = names as Record<string, unknown>
-
-  let pickedPubkey: string | null = null
-
-  const exact = namesMap[parsed.localPart]
-  if (typeof exact === 'string' && HEX_PUBKEY_RE.test(exact)) {
-    pickedPubkey = exact
-  } else {
+  if (typeof names === 'object' && names !== null && !Array.isArray(names)) {
+    const namesMap = names as Record<string, unknown>
+    const exact = namesMap[parsed.localPart]
     const underscore = namesMap['_']
-    if (typeof underscore === 'string' && HEX_PUBKEY_RE.test(underscore)) {
+    const first = parsed.localPart === '_' ? Object.values(namesMap)[0] : undefined
+
+    let pickedPubkey: string | null = null
+    if (typeof exact === 'string' && HEX_PUBKEY_RE.test(exact)) {
+      pickedPubkey = exact
+    } else if (typeof underscore === 'string' && HEX_PUBKEY_RE.test(underscore)) {
       pickedPubkey = underscore
-    } else if (parsed.localPart === '_') {
-      for (const v of Object.values(namesMap)) {
-        if (typeof v === 'string' && HEX_PUBKEY_RE.test(v)) {
-          pickedPubkey = v
-          break
-        }
-      }
+    } else if (typeof first === 'string' && HEX_PUBKEY_RE.test(first)) {
+      pickedPubkey = first
     }
+
+    if (pickedPubkey) {
+      const relays = extractRelays(obj, pickedPubkey)
+      return relays ? { pubkey: pickedPubkey.toLowerCase(), relays } : { pubkey: pickedPubkey.toLowerCase() }
+    }
+    if (parsed.localPart !== '_') return null
   }
 
-  if (!pickedPubkey) return null
-  const relays = extractRelays(obj, pickedPubkey)
-  return relays ? { pubkey: pickedPubkey.toLowerCase(), relays } : { pubkey: pickedPubkey.toLowerCase() }
+  // Current Amethyst also accepts a direct pubkey on domain records.
+  if (parsed.localPart === '_') {
+    const pubkey = obj['pubkey']
+    if (typeof pubkey === 'string' && HEX_PUBKEY_RE.test(pubkey)) {
+      const relays = extractRelayArray(obj)
+      return relays ? { pubkey: pubkey.toLowerCase(), relays } : { pubkey: pubkey.toLowerCase() }
+    }
+  }
+  return null
 }
 
 function extractFromIdentityObject(
@@ -669,12 +704,8 @@ function extractFromIdentityObject(
   // Try "pubkey" field first (id/ shape).
   const pk = obj['pubkey']
   if (typeof pk === 'string' && HEX_PUBKEY_RE.test(pk)) {
-    const relaysRaw = obj['relays']
-    if (Array.isArray(relaysRaw)) {
-      const relays = relaysRaw.filter((r): r is string => typeof r === 'string')
-      return relays.length > 0 ? { pubkey: pk.toLowerCase(), relays } : { pubkey: pk.toLowerCase() }
-    }
-    return { pubkey: pk.toLowerCase() }
+    const relays = extractRelayArray(obj)
+    return relays ? { pubkey: pk.toLowerCase(), relays } : { pubkey: pk.toLowerCase() }
   }
 
   // Fall back to NIP-05-like "names" with "_" root.
@@ -688,6 +719,13 @@ function extractFromIdentityObject(
   }
 
   return null
+}
+
+function extractRelayArray(obj: Record<string, unknown>): string[] | null {
+  const raw = obj['relays']
+  if (!Array.isArray(raw)) return null
+  const relays = raw.filter((relay): relay is string => typeof relay === 'string')
+  return relays.length > 0 ? relays : null
 }
 
 function extractRelays(obj: Record<string, unknown>, pubkey: string): string[] | null {

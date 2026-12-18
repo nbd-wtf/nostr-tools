@@ -1,248 +1,361 @@
 /**
- * ifa-0001 `import` chain resolution for Namecoin Domain Name Objects.
+ * Fail-closed traversal for Namecoin Domain Name Objects.
  *
- * Used by `./nip05namecoin.ts` to merge values from imported names into
- * the importing object before extracting record-specific fields like
- * `nostr`. Without this step, any `.bit` record that uses the
- * `"import"` shorthand resolves to `null` even when there's a valid
- * `nostr` pubkey one hop away.
+ * Ported from the NamecoinImportResolver used by current Amethyst (Quartz
+ * 2.37.0). It handles ifa-0001 imports, ncdns delegates, default maps, and
+ * DNS-ordered subdomain selectors without evaluating unrelated branches.
+ *
+ * A failed lookup, malformed record, cycle, or exhausted bound rejects the
+ * traversal. Local items are never used as a fallback for a failed import or
+ * delegate. The importing object's items win, followed by the FIRST import.
  *
  * Spec: https://github.com/namecoin/proposals/blob/master/ifa-0001.md
- *
- * Behavioural parity with the Kotlin reference impl at
- * `quartz/src/commonMain/kotlin/com/vitorpamplona/quartz/nip05DnsIdentifiers/namecoin/NamecoinImportResolver.kt`
- * in `vitorpamplona/amethyst` — same import shapes, same selector
- * semantics, same recursion / cycle / merge rules.
- *
- * Transport-free: the caller passes in a `fetcher` that maps a
- * Namecoin name (e.g. `d/foo`) to its raw value JSON string, or
- * `null` if the name does not exist / could not be fetched. Failures
- * are absorbed — a failed import contributes nothing and the
- * importing record's own items still apply.
  */
 
-/**
- * Async name lookup callback. Returns the raw value JSON string of
- * the named record, or `null` if the name does not exist / is
- * expired / could not be fetched.
- *
- * Called once per `import` target (deduplicated within a single
- * recursive expansion path).
- */
+export type JsonObject = Record<string, unknown>
+
+/** Return a raw Namecoin value JSON string, or null when it is unavailable. */
 export type NameValueFetcher = (namecoinName: string) => Promise<string | null>
 
-/**
- * The minimum recursion depth ifa-0001 requires implementations to
- * support. We default to this; deeper chains are silently truncated.
- */
-export const DEFAULT_MAX_DEPTH = 4
+/** Combined import/delegate/map depth and backend lookup bounds. */
+export const DEFAULT_MAX_DEPTH = 16
+export const DEFAULT_MAX_LOOKUPS = 16
+
+export type NamecoinResolutionLimits = {
+  maxDepth?: number
+  maxLookups?: number
+}
+
+export class NamecoinTraversalError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'NamecoinTraversalError'
+  }
+}
 
 type ImportOp = {
   name: string
-  /** DNS dotted, may be empty. Preserved as written. */
-  selector: string
+  selector: string[]
 }
 
-type JsonObject = Record<string, unknown>
+/**
+ * Resolve an already-fetched apex record through the selected map path and
+ * its imports/delegates. The apex counts as the first backend lookup.
+ */
+export async function resolveNamecoinRecord(
+  rootName: string,
+  root: JsonObject,
+  selector: string,
+  fetcher: NameValueFetcher,
+  limits: NamecoinResolutionLimits = {},
+): Promise<JsonObject> {
+  const labels = parseNamecoinSelector(selector)
+  if (labels === null) throw new NamecoinTraversalError(`Invalid subdomain selector: ${selector}`)
+  const traversal = new NamecoinTraversal(fetcher, limits)
+  traversal.seedRoot(rootName, root)
+  return traversal.resolveReference(rootName, labels, 0)
+}
 
 /**
- * Expand all `import` items in `root` (and recursively in imported
- * objects) up to `maxDepth` levels deep, returning a single merged
- * object with no `import` key.
- *
- * The merged object preserves the importing object's items unchanged;
- * imported items only fill in keys the importing object did not declare
- * (including keys whose value is `null` — those remain suppressed per
- * ifa-0001).
- *
- * If `root` has no `import` key, it is returned unchanged (no fetcher
- * calls are made).
+ * Expand an in-memory object's imports and delegates. This compatibility
+ * helper is useful for tests and callers that already have the root object.
+ * New network-backed callers should use {@link resolveNamecoinRecord} so the
+ * apex participates in cycle detection and the global lookup budget.
  */
 export async function expandImports(
   root: JsonObject,
   fetcher: NameValueFetcher,
   maxDepth: number = DEFAULT_MAX_DEPTH,
 ): Promise<JsonObject> {
-  return expandRecursive(root, fetcher, maxDepth, new Set<string>())
+  if (!isPlainObject(root)) throw new NamecoinTraversalError('Top-level value must be a JSON object')
+  const traversal = new NamecoinTraversal(fetcher, { maxDepth })
+  return traversal.resolveObject(root, '<root>', [], 0)
 }
 
-async function expandRecursive(
-  obj: JsonObject,
-  fetcher: NameValueFetcher,
-  budgetRemaining: number,
-  visited: Set<string>,
-): Promise<JsonObject> {
-  if (!Object.prototype.hasOwnProperty.call(obj, 'import')) return obj
-  const operations = parseImportItem(obj['import'])
-  if (operations === null) return removeImportKey(obj)
-  if (operations.length === 0 || budgetRemaining <= 0) return removeImportKey(obj)
+class NamecoinTraversal {
+  private readonly maxDepth: number
+  private readonly maxLookups: number
+  private readonly lookupMemo = new Map<string, Promise<JsonObject>>()
+  private readonly resolutionMemo = new Map<string, JsonObject>()
+  private readonly activeReferences = new Set<string>()
+  private lookupCount = 0
 
-  // Walk imports left-to-right. Spec is silent on multiple-import
-  // precedence; we follow the common-sense rule that LATER imports
-  // override EARLIER ones in the same array (otherwise listing two
-  // libraries would silently ignore the second). The whole accumulator
-  // still loses to the importing object on top of all of it.
-  let accumulator: JsonObject = {}
-  for (const op of operations) {
-    const visitKey = `${op.name}|${op.selector}`
-    if (visited.has(visitKey)) continue // cycle / duplicate within this chain
-    visited.add(visitKey)
-    try {
-      const importedRaw = await fetcher(op.name)
-      if (importedRaw === null || importedRaw === undefined) continue
-      const importedRoot = tryParseObject(importedRaw)
-      if (importedRoot === null) continue
-      const selectorView = applySelector(importedRoot, op.selector)
-      if (selectorView === null) continue
-      const expanded = await expandRecursive(selectorView, fetcher, budgetRemaining - 1, visited)
-      accumulator = mergeImporterWins(expanded, accumulator)
-    } finally {
-      visited.delete(visitKey)
+  constructor(
+    private readonly fetcher: NameValueFetcher,
+    limits: NamecoinResolutionLimits,
+  ) {
+    this.maxDepth = limits.maxDepth ?? DEFAULT_MAX_DEPTH
+    this.maxLookups = limits.maxLookups ?? DEFAULT_MAX_LOOKUPS
+    if (!Number.isInteger(this.maxDepth) || this.maxDepth < 1) {
+      throw new NamecoinTraversalError('maxDepth must be a positive integer')
+    }
+    if (!Number.isInteger(this.maxLookups) || this.maxLookups < 1) {
+      throw new NamecoinTraversalError('maxLookups must be a positive integer')
     }
   }
 
-  const withoutImport = removeImportKey(obj)
-  return mergeImporterWins(withoutImport, accumulator)
-}
-
-/**
- * Merge two objects with importer-wins semantics: every key in
- * `importer` stays as-is (including `null` values, which suppress the
- * imported counterpart per ifa-0001); keys present only in `imported`
- * are added.
- */
-function mergeImporterWins(importer: JsonObject, imported: JsonObject): JsonObject {
-  const importerKeys = Object.keys(importer)
-  const importedKeys = Object.keys(imported)
-  if (importedKeys.length === 0) return importer
-  if (importerKeys.length === 0) return imported
-  // Imported first so we can overwrite with importer. Object spread
-  // preserves insertion order (imported first, importer last); keys
-  // in both end up in the imported position with the importer value,
-  // matching the Kotlin LinkedHashMap behaviour.
-  const out: JsonObject = {}
-  for (const k of importedKeys) out[k] = imported[k]
-  for (const k of importerKeys) out[k] = importer[k]
-  return out
-}
-
-/**
- * Walk the imported object's `map` tree to the node addressed by
- * `selector` (DNS dotted, e.g. `relay`, `a.b.c`). Empty selector
- * returns `root` unchanged.
- *
- * Resolution rules per ifa-0001 §"map":
- *   - Exact label match wins.
- *   - Wildcard `*` matches any single label.
- *   - Empty key `""` is the default for the current level when no
- *     other match applies.
- *   - A non-object child terminates the walk with `null`.
- */
-function applySelector(root: JsonObject, selector: string): JsonObject | null {
-  if (selector.length === 0) return root
-  // Selector is DNS-dotted: leftmost label is the most-specific. The
-  // `map` tree is rooted at the parent and nests inwards toward the
-  // leaf, so we walk labels right-to-left (the rightmost label is the
-  // immediate child of the parent's `map`).
-  const labels = selector
-    .split('.')
-    .filter(s => s.length > 0)
-    .reverse()
-  if (labels.length === 0) return root
-
-  let current: JsonObject = root
-  for (const label of labels) {
-    const map = current['map']
-    if (!isPlainObject(map)) return null
-    const exact = (map as JsonObject)[label]
-    const wildcard = (map as JsonObject)['*']
-    const defaultChild = (map as JsonObject)['']
-    const child = pickFirstObject(exact, wildcard, defaultChild)
-    if (child === null) return null
-    current = child
+  seedRoot(name: string, root: JsonObject): void {
+    this.lookupMemo.set(name, Promise.resolve(root))
+    this.lookupCount = 1
   }
-  return current
-}
 
-function pickFirstObject(...candidates: unknown[]): JsonObject | null {
-  for (const c of candidates) {
-    if (isPlainObject(c)) return c as JsonObject
+  async resolveReference(name: string, selector: string[], depth: number): Promise<JsonObject> {
+    if (depth > this.maxDepth) throw new NamecoinTraversalError(`Traversal depth exceeded at ${name}`)
+
+    const selectorText = selector.join('.')
+    const visitKey = `${name}|${selectorText}`
+    const memoKey = `${visitKey}@${depth}`
+    const memoized = this.resolutionMemo.get(memoKey)
+    if (memoized !== undefined) return memoized
+    if (this.activeReferences.has(visitKey)) {
+      throw new NamecoinTraversalError(`Cyclic Namecoin reference: ${visitKey}`)
+    }
+
+    this.activeReferences.add(visitKey)
+    try {
+      const record = await this.lookupRecord(name)
+      const resolved = await this.resolveObject(record, name, selector, depth)
+      this.resolutionMemo.set(memoKey, resolved)
+      return resolved
+    } finally {
+      this.activeReferences.delete(visitKey)
+    }
   }
-  return null
-}
 
-function tryParseObject(rawJson: string): JsonObject | null {
-  try {
-    const parsed = JSON.parse(rawJson) as unknown
-    return isPlainObject(parsed) ? (parsed as JsonObject) : null
-  } catch {
-    return null
+  private lookupRecord(name: string): Promise<JsonObject> {
+    const memoized = this.lookupMemo.get(name)
+    if (memoized !== undefined) return memoized
+    if (this.lookupCount >= this.maxLookups) {
+      throw new NamecoinTraversalError(`Lookup budget exceeded at ${name}`)
+    }
+    this.lookupCount++
+
+    const pending = (async (): Promise<JsonObject> => {
+      let raw: string | null
+      try {
+        raw = await this.fetcher(name)
+      } catch {
+        throw new NamecoinTraversalError(`Failed to fetch ${name}`)
+      }
+      if (raw === null) throw new NamecoinTraversalError(`Name not found: ${name}`)
+
+      let value: unknown
+      try {
+        value = JSON.parse(raw)
+      } catch {
+        throw new NamecoinTraversalError(`Malformed JSON value for ${name}`)
+      }
+      if (!isPlainObject(value)) {
+        throw new NamecoinTraversalError(`Top-level value for ${name} must be a JSON object`)
+      }
+      return value
+    })()
+
+    this.lookupMemo.set(name, pending)
+    return pending
+  }
+
+  async resolveObject(raw: JsonObject, currentName: string, selector: string[], depth: number): Promise<JsonObject> {
+    if (depth > this.maxDepth) throw new NamecoinTraversalError(`Traversal depth exceeded at ${currentName}`)
+
+    // ncdns delegate semantics are exclusive: local records are ignored.
+    if (Object.prototype.hasOwnProperty.call(raw, 'delegate') && raw.delegate !== null) {
+      const operations = parseOperations(raw.delegate)
+      if (operations === null || operations.length !== 1) {
+        throw new NamecoinTraversalError(`Delegate for ${currentName} requires exactly one valid target`)
+      }
+      const op = operations[0]
+      // Select the delegate's own selector, then the path relative to it.
+      return this.resolveReference(op.name, [...selector, ...op.selector], depth + 1)
+    }
+
+    const withDefaults = await this.expandDefaultMap(raw, currentName, depth)
+    const merged = await this.expandImports(withDefaults, currentName, depth)
+    return this.selectSubdomain(merged, currentName, selector, depth)
+  }
+
+  private async expandDefaultMap(obj: JsonObject, currentName: string, depth: number): Promise<JsonObject> {
+    if (!Object.prototype.hasOwnProperty.call(obj, 'map') || obj.map === null) return obj
+    if (!isPlainObject(obj.map)) throw new NamecoinTraversalError(`map item for ${currentName} must be an object`)
+
+    const map = obj.map
+    if (!Object.prototype.hasOwnProperty.call(map, '')) return obj
+    const defaultElement = map['']
+    const withoutDefault = removeDefaultMapEntry(obj, map)
+    if (defaultElement === null) return withoutDefault
+
+    // String map children are the legacy IP shorthand and contribute no
+    // Nostr fields. Other non-object values are malformed.
+    const defaultObject = mapChildObject(defaultElement, currentName, 'default map child')
+    const expanded = await this.resolveObject(defaultObject, currentName, [], depth + 1)
+    return mergeImporterWins(withoutDefault, expanded)
+  }
+
+  private async expandImports(obj: JsonObject, currentName: string, depth: number): Promise<JsonObject> {
+    if (!Object.prototype.hasOwnProperty.call(obj, 'import')) return obj
+    if (obj.import === null) return removeKey(obj, 'import')
+    const operations = parseOperations(obj.import)
+    if (operations === null) throw new NamecoinTraversalError(`Invalid import item for ${currentName}`)
+
+    let accumulator: JsonObject = {}
+    for (const op of operations) {
+      const imported = await this.resolveReference(op.name, op.selector, depth + 1)
+      // IFA-0001: direct items win, then the FIRST import.
+      accumulator = mergeImporterWins(accumulator, imported)
+    }
+    return mergeImporterWins(removeKey(obj, 'import'), accumulator)
+  }
+
+  private async selectSubdomain(
+    obj: JsonObject,
+    currentName: string,
+    selector: string[],
+    depth: number,
+  ): Promise<JsonObject> {
+    if (selector.length === 0) return obj
+    if (!Object.prototype.hasOwnProperty.call(obj, 'map') || obj.map === null) {
+      throw new NamecoinTraversalError(`Subdomain selector not found for ${currentName}: ${selector.join('.')}`)
+    }
+    if (!isPlainObject(obj.map)) throw new NamecoinTraversalError(`map item for ${currentName} must be an object`)
+
+    const label = selector[selector.length - 1]
+    const exact = obj.map[label] === null ? undefined : obj.map[label]
+    const wildcard = obj.map['*'] === null ? undefined : obj.map['*']
+    const child = exact ?? wildcard
+    if (child === undefined) {
+      throw new NamecoinTraversalError(`Subdomain selector not found for ${currentName}: ${selector.join('.')}`)
+    }
+
+    const childObject = mapChildObject(child, currentName, `map child ${label}`)
+    return this.resolveObject(childObject, currentName, selector.slice(0, -1), depth + 1)
   }
 }
 
-function removeImportKey(obj: JsonObject): JsonObject {
-  if (!Object.prototype.hasOwnProperty.call(obj, 'import')) return obj
-  const out: JsonObject = {}
-  for (const k of Object.keys(obj)) {
-    if (k !== 'import') out[k] = obj[k]
-  }
-  return out
-}
-
-/**
- * Parse the value of an `import` item into a flat list of {@link ImportOp}
- * descriptors. Returns `null` if the value is malformed.
- *
- * Accepted shapes (in order of preference):
- *   - canonical: `[ ["d/foo"], ["d/bar","sub"] ]`
- *   - shorthand string: `"d/foo"` → one op with no selector
- *   - shorthand single-array: `["d/foo"]` → one op with no selector
- *   - shorthand pair-array: `["d/foo","sub"]` → one op with selector
- *
- * Anything else is treated as malformed and the import is skipped.
- */
-function parseImportItem(item: unknown): ImportOp[] | null {
-  // Shorthand: bare string.
+function parseOperations(item: unknown): ImportOp[] | null {
   if (typeof item === 'string') {
-    const trimmed = item.trim()
-    if (trimmed.length === 0) return null
-    return [{ name: trimmed, selector: '' }]
+    const op = operation(item, '')
+    return op === null ? null : [op]
   }
-
   if (!Array.isArray(item)) return null
   if (item.length === 0) return []
 
-  // Distinguish: array-of-arrays (canonical) vs array-of-strings (shorthand).
-  if (Array.isArray(item[0])) {
-    const ops: ImportOp[] = []
-    for (const entry of item) {
-      if (!Array.isArray(entry)) continue
-      const op = opFromArray(entry)
-      if (op !== null) ops.push(op)
+  if (item.every(entry => typeof entry === 'string')) {
+    const strings = item as string[]
+    // Keep the legacy [name, selector] shorthand only when the second
+    // string cannot itself be a Namecoin key. Otherwise all strings are
+    // separate imports, as specified by ifa-0001.
+    if (strings.length === 2 && looksLikeNamecoinKey(strings[0]) && !looksLikeNamecoinKey(strings[1])) {
+      const op = operation(strings[0], strings[1])
+      return op === null ? null : [op]
     }
-    return ops
+    const operations: ImportOp[] = []
+    for (const name of strings) {
+      const op = operation(name, '')
+      if (op === null) return null
+      operations.push(op)
+    }
+    return operations
   }
 
-  // Shorthand: ["name"] or ["name","selector"].
-  const op = opFromArray(item)
-  return op === null ? [] : [op]
+  const operations: ImportOp[] = []
+  for (const entry of item) {
+    if (!Array.isArray(entry) || entry.length < 1 || entry.length > 2) return null
+    if (typeof entry[0] !== 'string') return null
+    if (entry.length === 2 && typeof entry[1] !== 'string') return null
+    const op = operation(entry[0], entry.length === 2 ? entry[1] : '')
+    if (op === null) return null
+    operations.push(op)
+  }
+  return operations
 }
 
-function opFromArray(arr: unknown[]): ImportOp | null {
-  if (arr.length === 0) return null
-  const rawName = arr[0]
-  if (typeof rawName !== 'string') return null
-  const name = rawName.trim()
-  if (name.length === 0) return null
-  let selector = ''
-  if (arr.length >= 2) {
-    const rawSelector = arr[1]
-    if (typeof rawSelector !== 'string') return null
-    selector = rawSelector.trim()
+function operation(name: string, selector: string): ImportOp | null {
+  if (!isValidNamecoinReference(name)) return null
+  const labels = parseNamecoinSelector(selector, true)
+  return labels === null ? null : { name, selector: labels }
+}
+
+export function parseNamecoinSelector(selector: string, allowWildcard = false): string[] | null {
+  if (selector.length === 0) return []
+  if (selector.length > 253 || selector.startsWith('.') || selector.endsWith('.')) return null
+  const labels = selector.toLowerCase().split('.')
+  if (labels.some(label => !isValidNamecoinMapLabel(label, allowWildcard))) return null
+  return labels
+}
+
+export function isValidNamecoinApex(label: string): boolean {
+  return (
+    label.length >= 1 &&
+    label.length <= 63 &&
+    /^(?:xn--)?[a-z0-9]+(?:-[a-z0-9]+)*$/.test(label) &&
+    !/^[0-9]+$/.test(label)
+  )
+}
+
+export function isValidNamecoinMapLabel(label: string, allowWildcard = false): boolean {
+  return (
+    (allowWildcard && label === '*') ||
+    (label.length >= 1 && label.length <= 63 && /^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?$/.test(label))
+  )
+}
+
+export function isValidNamecoinReference(name: string): boolean {
+  if (name.length < 3 || name.length > 255 || !name.includes('/') || name.toLowerCase().endsWith('.bit')) {
+    return false
   }
-  // Trailing dot is forbidden by ifa-0001; treat as malformed → skip.
-  if (selector.endsWith('.')) return null
-  return { name, selector }
+  if (
+    !Array.from(name).every(char => {
+      const code = char.charCodeAt(0)
+      return code >= 33 && code <= 126
+    })
+  ) {
+    return false
+  }
+  return name.startsWith('d/') ? isValidNamecoinApex(name.slice(2)) : true
+}
+
+function looksLikeNamecoinKey(value: string): boolean {
+  return value.includes('/') && isValidNamecoinReference(value)
+}
+
+function mapChildObject(value: unknown, currentName: string, description: string): JsonObject {
+  if (isPlainObject(value)) return value
+  if (typeof value === 'string') return {}
+  throw new NamecoinTraversalError(`${description} for ${currentName} must be an object or string`)
+}
+
+function mergeImporterWins(importer: JsonObject, imported: JsonObject): JsonObject {
+  const importedKeys = Object.keys(imported)
+  const importerKeys = Object.keys(importer)
+  if (importedKeys.length === 0) return importer
+  if (importerKeys.length === 0) return imported
+  const out: JsonObject = {}
+  for (const key of importedKeys) out[key] = imported[key]
+  for (const key of importerKeys) out[key] = importer[key]
+  return out
+}
+
+function removeDefaultMapEntry(obj: JsonObject, map: JsonObject): JsonObject {
+  const newMap: JsonObject = {}
+  for (const key of Object.keys(map)) {
+    if (key.length > 0) newMap[key] = map[key]
+  }
+  return replaceKey(obj, 'map', newMap)
+}
+
+function removeKey(obj: JsonObject, keyToRemove: string): JsonObject {
+  if (!Object.prototype.hasOwnProperty.call(obj, keyToRemove)) return obj
+  const out: JsonObject = {}
+  for (const key of Object.keys(obj)) {
+    if (key !== keyToRemove) out[key] = obj[key]
+  }
+  return out
+}
+
+function replaceKey(obj: JsonObject, keyToReplace: string, value: unknown): JsonObject {
+  const out: JsonObject = {}
+  for (const key of Object.keys(obj)) out[key] = key === keyToReplace ? value : obj[key]
+  return out
 }
 
 function isPlainObject(value: unknown): value is JsonObject {

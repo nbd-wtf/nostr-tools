@@ -131,6 +131,25 @@ test('extractNostrFromValue: id/ identity object with pubkey + relays', () => {
   expect(got).toEqual({ pubkey: pk, relays: ['wss://relay.example'] })
 })
 
+test('extractNostrFromValue: domain object accepts direct pubkey and relay array', () => {
+  const pk = 'c'.repeat(64)
+  const got = extractNostrFromValue(JSON.stringify({ nostr: { pubkey: pk, relays: ['wss://root.example'] } }), {
+    namecoinName: 'd/example',
+    localPart: '_',
+    isDomain: true,
+    subdomainSelector: '',
+  } as any)
+  expect(got).toEqual({ pubkey: pk, relays: ['wss://root.example'] })
+})
+
+test('extractNostrFromValue: root fallback only considers the first names entry', () => {
+  const got = extractNostrFromValue(
+    JSON.stringify({ nostr: { names: { broken: 'not-a-pubkey', later: 'd'.repeat(64) } } }),
+    { namecoinName: 'd/example', localPart: '_', isDomain: true, subdomainSelector: '' } as any,
+  )
+  expect(got).toBeNull()
+})
+
 test('extractNostrFromValue: returns null on missing or malformed nostr field', () => {
   const ctx = { namecoinName: 'd/x', localPart: '_', isDomain: true } as any
   expect(extractNostrFromValue('not json', ctx)).toBeNull()
@@ -294,6 +313,21 @@ test('queryProfile: resolves a NAME_FIRSTUPDATE record and verifies pubkey case-
   }
 })
 
+test('queryProfile: resolves a .bit subdomain through the apex map', async () => {
+  const pk = 'f'.repeat(64)
+  const port = 51010
+  const fake = startFakeElectrumX(
+    port,
+    'd/example',
+    JSON.stringify({ map: { www: { nostr: { pubkey: pk } }, other: { delegate: 'd/missing' } } }),
+  )
+  try {
+    expect(await queryProfile('www.example.bit', [{ host: 'mock-electrumx.example', port }])).toEqual({ pubkey: pk })
+  } finally {
+    fake.stop()
+  }
+})
+
 test('queryProfile: resolves alice@example.bit via extended names map', async () => {
   const pk = '8'.repeat(64)
   const name = 'd/exampletwo'
@@ -440,6 +474,18 @@ test('queryProfile: resolves through ifa-0001 import chain (importer has no nost
   try {
     const got = await queryProfile('importer.bit', [{ host: 'mock-electrumx.example', port }])
     expect(got).toEqual({ pubkey: pk })
+  } finally {
+    fake.stop()
+  }
+})
+
+test('queryProfile: failed import fails closed instead of using local nostr', async () => {
+  const port = 51011
+  const fake = startMultiNameFakeElectrumX(port, {
+    'd/importfail': JSON.stringify({ import: 'd/missing', nostr: '1'.repeat(64) }),
+  })
+  try {
+    expect(await queryProfile('importfail.bit', [{ host: 'mock-electrumx.example', port }])).toBeNull()
   } finally {
     fake.stop()
   }

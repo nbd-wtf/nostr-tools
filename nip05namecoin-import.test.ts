@@ -1,12 +1,16 @@
-/* eslint-disable @typescript-eslint/no-explicit-any */
 import { test, expect } from 'bun:test'
 
-import { expandImports, type NameValueFetcher, DEFAULT_MAX_DEPTH } from './nip05namecoin-import.ts'
+import {
+  expandImports,
+  resolveNamecoinRecord,
+  NamecoinTraversalError,
+  DEFAULT_MAX_DEPTH,
+  DEFAULT_MAX_LOOKUPS,
+  type NameValueFetcher,
+} from './nip05namecoin-import.ts'
 
-// Hermetic: no network. Every "imported" name is served by an in-memory
-// map. Behavioural parity with the Kotlin reference impl
-// (Amethyst quartz NamecoinImportTest.kt).
-
+// Hermetic parity tests for the resolver used by current Amethyst / Quartz
+// 2.37.0. No sockets are opened; referenced names come from this table.
 function makeFetcher(table: Record<string, string>): {
   fetcher: NameValueFetcher
   calls: string[]
@@ -19,87 +23,67 @@ function makeFetcher(table: Record<string, string>): {
   return { fetcher, calls }
 }
 
-test('no import key returns object unchanged and never calls the fetcher', async () => {
+test('no import key returns the object unchanged without fetching', async () => {
   const root = { ip: '1.2.3.4' }
   const { fetcher, calls } = makeFetcher({})
-  const expanded = await expandImports(root, fetcher)
-  expect(expanded).toEqual(root)
-  expect(calls.length).toBe(0)
+  expect(await expandImports(root, fetcher)).toEqual(root)
+  expect(calls).toEqual([])
 })
 
-test('string shorthand import merges imported items into importer', async () => {
-  // ifa-0001 canonical form is array-of-arrays, but the string form
-  // `"import": "d/foo"` is widely used in practice.
+test('string shorthand imports fields while importer items win', async () => {
   const root = { import: 'd/lib', ip: '1.1.1.1' }
   const { fetcher } = makeFetcher({
     'd/lib': JSON.stringify({ ip: '9.9.9.9', nostr: { names: { _: 'abc' } } }),
   })
-  const expanded: any = await expandImports(root, fetcher)
-  expect(expanded.ip).toBe('1.1.1.1') // importer wins
-  expect(expanded.nostr.names._).toBe('abc') // imports fill in
-  expect('import' in expanded).toBe(false) // import key stripped
+  const expanded = await expandImports(root, fetcher)
+  expect(expanded.ip).toBe('1.1.1.1')
+  expect(expanded.nostr).toEqual({ names: { _: 'abc' } })
+  expect('import' in expanded).toBe(false)
 })
 
-test('canonical array-of-arrays processes each in order, last-wins among imports', async () => {
-  const root = { import: [['d/a'], ['d/b']] }
+test('first import wins over later imports and local record wins over both', async () => {
+  const root = { import: [['d/a'], ['d/b']], tag: 'local' }
   const { fetcher } = makeFetcher({
-    'd/a': JSON.stringify({ ip: '10.0.0.1', tag: 'from-a' }),
-    'd/b': JSON.stringify({ ip: '10.0.0.2', extra: 'from-b' }),
+    'd/a': JSON.stringify({ ip: '10.0.0.1', tag: 'from-a', a: true }),
+    'd/b': JSON.stringify({ ip: '10.0.0.2', tag: 'from-b', b: true }),
   })
-  const expanded: any = await expandImports(root, fetcher)
-  // d/b is processed AFTER d/a, so its `ip` overrides d/a's; importer has none.
-  expect(expanded.ip).toBe('10.0.0.2')
-  expect(expanded.tag).toBe('from-a')
-  expect(expanded.extra).toBe('from-b')
+  const expanded = await expandImports(root, fetcher)
+  expect(expanded.ip).toBe('10.0.0.1')
+  expect(expanded.tag).toBe('local')
+  expect(expanded.a).toBe(true)
+  expect(expanded.b).toBe(true)
 })
 
-test('pair-array shorthand uses subdomain selector', async () => {
+test('pair-array shorthand selects a subdomain before merging', async () => {
   const root = { import: ['d/lib', 'relay'] }
   const { fetcher } = makeFetcher({
-    'd/lib': JSON.stringify({
-      ip: '1.1.1.1',
-      map: { relay: { ip: '7.7.7.7', tag: 'selected' } },
-    }),
+    'd/lib': JSON.stringify({ ip: '1.1.1.1', map: { relay: { ip: '7.7.7.7', tag: 'selected' } } }),
   })
-  const expanded: any = await expandImports(root, fetcher)
-  // map.relay was selected; top-level ip (1.1.1.1) is NOT seen.
+  const expanded = await expandImports(root, fetcher)
   expect(expanded.ip).toBe('7.7.7.7')
   expect(expanded.tag).toBe('selected')
 })
 
-test('single-element shorthand array imports without selector', async () => {
-  const root = { import: ['d/lib'] }
-  const { fetcher } = makeFetcher({
-    'd/lib': JSON.stringify({ pubkey: 'ff' }),
+test('all-string arrays are multiple imports when both entries are Namecoin keys', async () => {
+  const root = { import: ['d/a', 'd/b'] }
+  const { fetcher, calls } = makeFetcher({
+    'd/a': JSON.stringify({ first: true, shared: 'a' }),
+    'd/b': JSON.stringify({ second: true, shared: 'b' }),
   })
-  const expanded: any = await expandImports(root, fetcher)
-  expect(expanded.pubkey).toBe('ff')
+  const expanded = await expandImports(root, fetcher)
+  expect(calls).toEqual(['d/a', 'd/b'])
+  expect(expanded).toEqual({ first: true, second: true, shared: 'a' })
 })
 
-test('importer items take precedence over imported items', async () => {
-  const root = { import: 'd/lib', ip: '1.1.1.1', extra: 'local' }
-  const { fetcher } = makeFetcher({
-    'd/lib': JSON.stringify({ ip: '9.9.9.9', extra: 'remote', 'only-imported': 'yes' }),
-  })
-  const expanded: any = await expandImports(root, fetcher)
-  expect(expanded.ip).toBe('1.1.1.1')
-  expect(expanded.extra).toBe('local')
-  expect(expanded['only-imported']).toBe('yes')
-})
-
-test('null in importer suppresses imported value', async () => {
-  // ifa-0001: null is "present for precedence" — semantic suppression.
+test('null in the importer suppresses the imported value', async () => {
   const root = { import: 'd/lib', ip: null }
-  const { fetcher } = makeFetcher({
-    'd/lib': JSON.stringify({ ip: '9.9.9.9', other: 'keep' }),
-  })
-  const expanded: any = await expandImports(root, fetcher)
-  expect('ip' in expanded).toBe(true)
+  const { fetcher } = makeFetcher({ 'd/lib': JSON.stringify({ ip: '9.9.9.9', other: 'keep' }) })
+  const expanded = await expandImports(root, fetcher)
   expect(expanded.ip).toBeNull()
   expect(expanded.other).toBe('keep')
 })
 
-test('recursion depth four is supported (spec-mandated minimum)', async () => {
+test('four import levels are supported', async () => {
   const root = { import: 'd/a' }
   const { fetcher } = makeFetcher({
     'd/a': JSON.stringify({ import: 'd/b', layer: 'a' }),
@@ -107,168 +91,188 @@ test('recursion depth four is supported (spec-mandated minimum)', async () => {
     'd/c': JSON.stringify({ import: 'd/d', layer: 'c' }),
     'd/d': JSON.stringify({ layer: 'd', deep: 'reached' }),
   })
-  const expanded: any = await expandImports(root, fetcher)
-  // Each layer overrides "layer" so the importer sees "a".
+  const expanded = await expandImports(root, fetcher)
   expect(expanded.layer).toBe('a')
   expect(expanded.deep).toBe('reached')
 })
 
-test('recursion deeper than maxDepth is silently truncated', async () => {
-  const root = { import: 'd/a', local: 'keep' }
+test('depth exhaustion fails closed instead of truncating into local success', async () => {
+  const root = { import: 'd/a', local: 'must-not-survive' }
   const { fetcher } = makeFetcher({
     'd/a': JSON.stringify({ import: 'd/b', tag: 'from-a' }),
-    'd/b': JSON.stringify({ tag: 'from-b', leaf: 'wont-show' }),
+    'd/b': JSON.stringify({ tag: 'from-b' }),
   })
-  const expanded: any = await expandImports(root, fetcher, 1)
-  expect(expanded.tag).toBe('from-a')
-  expect(expanded.local).toBe('keep')
-  expect(expanded.leaf).toBeUndefined()
+  await expect(expandImports(root, fetcher, 1)).rejects.toThrow(NamecoinTraversalError)
 })
 
-test('default maxDepth matches ifa-0001 minimum (4)', () => {
-  expect(DEFAULT_MAX_DEPTH).toBe(4)
+test('default bounds match current Amethyst', () => {
+  expect(DEFAULT_MAX_DEPTH).toBe(16)
+  expect(DEFAULT_MAX_LOOKUPS).toBe(16)
 })
 
-test('failed import lookup is treated as empty object, importer items still apply', async () => {
-  const root = { import: 'd/missing', local: 'survives' }
+test('failed import fails closed even when a local nostr record exists', async () => {
+  const root = { import: 'd/missing', nostr: 'a'.repeat(64) }
   const { fetcher } = makeFetcher({})
-  const expanded: any = await expandImports(root, fetcher)
-  expect(expanded.local).toBe('survives')
-  expect('import' in expanded).toBe(false)
+  await expect(expandImports(root, fetcher)).rejects.toThrow('Name not found: d/missing')
 })
 
-test('malformed JSON in imported value is treated as empty object', async () => {
-  const root = { import: 'd/bad', local: 'survives' }
+test('malformed imported JSON fails closed', async () => {
+  const root = { import: 'd/bad', local: 'must-not-survive' }
   const { fetcher } = makeFetcher({ 'd/bad': '{not-json' })
-  const expanded: any = await expandImports(root, fetcher)
-  expect(expanded.local).toBe('survives')
+  await expect(expandImports(root, fetcher)).rejects.toThrow('Malformed JSON value for d/bad')
 })
 
-test('fetcher throwing is treated as empty object (best-effort)', async () => {
-  // Defence in depth: even though the wired-up fetcher in nip05namecoin.ts
-  // catches its own errors, expandImports should not crash if someone
-  // wires a fetcher that throws.
-  const root = { import: 'd/explode', local: 'survives' }
+test('fetcher errors fail closed', async () => {
+  const root = { import: 'd/explode', local: 'must-not-survive' }
   const fetcher: NameValueFetcher = async () => {
     throw new Error('transport boom')
   }
-  // Current impl propagates fetcher errors; document the contract here
-  // by asserting the throw. Wire-side fetchers must catch.
-  let threw = false
-  try {
-    await expandImports(root, fetcher)
-  } catch {
-    threw = true
-  }
-  expect(threw).toBe(true)
+  await expect(expandImports(root, fetcher)).rejects.toThrow('Failed to fetch d/explode')
 })
 
-test('cycle in imports is broken without infinite recursion', async () => {
-  const root = { import: 'd/a', local: 'top' }
-  const { fetcher } = makeFetcher({
-    'd/a': JSON.stringify({ import: 'd/b', fromA: 'yes' }),
-    'd/b': JSON.stringify({ import: 'd/a', fromB: 'yes' }),
+test('import cycles are rejected with bounded backend lookups', async () => {
+  const root = { import: 'd/a', local: 'must-not-survive' }
+  const { fetcher, calls } = makeFetcher({
+    'd/a': JSON.stringify({ import: 'd/b' }),
+    'd/b': JSON.stringify({ import: 'd/a' }),
   })
-  const expanded: any = await expandImports(root, fetcher)
-  expect(expanded.local).toBe('top')
-  expect(expanded.fromA).toBe('yes')
-  expect(expanded.fromB).toBe('yes')
+  await expect(expandImports(root, fetcher)).rejects.toThrow('Cyclic Namecoin reference')
+  expect(calls).toEqual(['d/a', 'd/b'])
 })
 
 test('empty import array is a no-op', async () => {
   const root = { import: [], ip: '1.1.1.1' }
   const { fetcher, calls } = makeFetcher({})
-  const expanded: any = await expandImports(root, fetcher)
+  const expanded = await expandImports(root, fetcher)
   expect(expanded.ip).toBe('1.1.1.1')
   expect('import' in expanded).toBe(false)
-  expect(calls.length).toBe(0)
+  expect(calls).toEqual([])
 })
 
-test('malformed import value (non-string/array) drops the import', async () => {
-  // Numbers, booleans, and objects are not valid import values.
+test('malformed import shape is rejected before fetching', async () => {
   const root = { import: 42, ip: '1.1.1.1' }
   const { fetcher, calls } = makeFetcher({})
-  const expanded: any = await expandImports(root, fetcher)
-  expect(expanded.ip).toBe('1.1.1.1')
-  expect('import' in expanded).toBe(false)
-  expect(calls.length).toBe(0)
+  await expect(expandImports(root, fetcher)).rejects.toThrow('Invalid import item')
+  expect(calls).toEqual([])
 })
 
-test('selector with trailing dot is treated as malformed and skipped', async () => {
-  // ifa-0001 forbids trailing dots in selectors.
+test('oversized nested import tuple is rejected before fetching', async () => {
+  const root = { import: [['d/lib', '', 'unexpected']] }
+  const { fetcher, calls } = makeFetcher({})
+  await expect(expandImports(root, fetcher)).rejects.toThrow('Invalid import item')
+  expect(calls).toEqual([])
+})
+
+test('selector with trailing dot is rejected before fetching', async () => {
   const root = { import: ['d/lib', 'relay.'] }
-  const { fetcher, calls } = makeFetcher({
-    'd/lib': JSON.stringify({ ip: '1.1.1.1' }),
-  })
-  const expanded: any = await expandImports(root, fetcher)
-  expect('import' in expanded).toBe(false)
-  expect(expanded.ip).toBeUndefined()
-  expect(calls.length).toBe(0) // skipped before fetching
+  const { fetcher, calls } = makeFetcher({ 'd/lib': JSON.stringify({ ip: '1.1.1.1' }) })
+  await expect(expandImports(root, fetcher)).rejects.toThrow('Invalid import item')
+  expect(calls).toEqual([])
 })
 
-test('selector walks the map tree right-to-left (DNS-ordered)', async () => {
-  // Selector "a.b" → walk b first (immediate child of root.map), then a.
+test('selector walks the map tree right-to-left in DNS order', async () => {
   const root = { import: ['d/lib', 'a.b'] }
   const { fetcher } = makeFetcher({
-    'd/lib': JSON.stringify({
-      map: {
-        b: {
-          map: {
-            a: { tag: 'leaf-ab' },
-          },
-        },
-      },
-    }),
+    'd/lib': JSON.stringify({ map: { b: { map: { a: { tag: 'leaf-ab' } } } } }),
   })
-  const expanded: any = await expandImports(root, fetcher)
-  expect(expanded.tag).toBe('leaf-ab')
+  expect((await expandImports(root, fetcher)).tag).toBe('leaf-ab')
 })
 
-test('selector wildcard `*` matches any single label', async () => {
+test('selector falls back to wildcard', async () => {
   const root = { import: ['d/lib', 'unknown'] }
   const { fetcher } = makeFetcher({
-    'd/lib': JSON.stringify({
-      map: { '*': { tag: 'wildcard-hit' } },
-    }),
+    'd/lib': JSON.stringify({ map: { '*': { tag: 'wildcard-hit' } } }),
   })
-  const expanded: any = await expandImports(root, fetcher)
-  expect(expanded.tag).toBe('wildcard-hit')
+  expect((await expandImports(root, fetcher)).tag).toBe('wildcard-hit')
 })
 
-test('selector empty key `""` is the default for the current level', async () => {
-  const root = { import: ['d/lib', 'unknown'] }
-  const { fetcher } = makeFetcher({
-    'd/lib': JSON.stringify({
-      map: { '': { tag: 'default-hit' } },
-    }),
-  })
-  const expanded: any = await expandImports(root, fetcher)
-  expect(expanded.tag).toBe('default-hit')
+test('default map supplies apex fields but is not a subdomain wildcard or ancestor fallback', async () => {
+  const root = { map: { '': { ancestor: true, shared: 'default' }, www: { shared: 'www' } } }
+  const { fetcher } = makeFetcher({})
+  const apex = await resolveNamecoinRecord('d/example', root, '', fetcher)
+  expect(apex.ancestor).toBe(true)
+  expect(apex.shared).toBe('default')
+  const selected = await resolveNamecoinRecord('d/example', root, 'www', fetcher)
+  expect(selected.ancestor).toBeUndefined()
+  expect(selected.shared).toBe('www')
+  await expect(resolveNamecoinRecord('d/example', root, 'missing', fetcher)).rejects.toThrow(
+    'Subdomain selector not found',
+  )
 })
 
-test('selector exact match wins over wildcard and default', async () => {
-  const root = { import: ['d/lib', 'relay'] }
-  const { fetcher } = makeFetcher({
-    'd/lib': JSON.stringify({
-      map: {
-        relay: { who: 'exact' },
-        '*': { who: 'wild' },
-        '': { who: 'default' },
-      },
-    }),
-  })
-  const expanded: any = await expandImports(root, fetcher)
-  expect(expanded.who).toBe('exact')
+test('malformed exact map child fails instead of using wildcard', async () => {
+  const root = { map: { www: 42, '*': { nostr: 'must-not-be-used' } } }
+  const { fetcher } = makeFetcher({})
+  await expect(resolveNamecoinRecord('d/example', root, 'www', fetcher)).rejects.toThrow('must be an object or string')
 })
 
-test('non-object child in map terminates selector walk with null (empty merge)', async () => {
-  const root = { import: ['d/lib', 'a'], local: 'survives' }
-  const { fetcher } = makeFetcher({
-    // map.a is a string, not an object — selector should bail.
-    'd/lib': JSON.stringify({ map: { a: 'oops' } }),
+test('string map children are legacy IP shorthand with no Nostr fields', async () => {
+  const root = { nostr: 'parent', map: { www: '192.0.2.1' } }
+  const { fetcher } = makeFetcher({})
+  expect(await resolveNamecoinRecord('d/example', root, 'www', fetcher)).toEqual({})
+})
+
+test('delegate exclusively replaces the local record', async () => {
+  const root = { delegate: 'dd/target', nostr: 'local' }
+  const { fetcher } = makeFetcher({ 'dd/target': JSON.stringify({ nostr: 'delegated' }) })
+  expect((await expandImports(root, fetcher)).nostr).toBe('delegated')
+})
+
+test('delegate without target nostr does not resurrect local nostr', async () => {
+  const root = { delegate: 'dd/target', nostr: 'local' }
+  const { fetcher } = makeFetcher({ 'dd/target': JSON.stringify({ other: true }) })
+  const expanded = await expandImports(root, fetcher)
+  expect(expanded.nostr).toBeUndefined()
+  expect(expanded.other).toBe(true)
+})
+
+test('failed delegation fails closed without local fallback', async () => {
+  const root = { delegate: 'dd/missing', nostr: 'local' }
+  const { fetcher } = makeFetcher({})
+  await expect(expandImports(root, fetcher)).rejects.toThrow('Name not found: dd/missing')
+})
+
+test('multiple delegate targets are rejected as ambiguous', async () => {
+  const root = { delegate: ['dd/a', 'dd/b'] }
+  const { fetcher, calls } = makeFetcher({})
+  await expect(expandImports(root, fetcher)).rejects.toThrow('exactly one valid target')
+  expect(calls).toEqual([])
+})
+
+test('lookup budget is global across imports and includes the apex', async () => {
+  const root = { import: [['d/a'], ['d/b']] }
+  const { fetcher, calls } = makeFetcher({
+    'd/a': JSON.stringify({ a: true }),
+    'd/b': JSON.stringify({ b: true }),
   })
-  const expanded: any = await expandImports(root, fetcher)
-  expect(expanded.local).toBe('survives')
-  // Selector walk bailed → imported view is null → nothing merged.
-  expect(expanded.tag).toBeUndefined()
+  await expect(resolveNamecoinRecord('d/root', root, '', fetcher, { maxLookups: 2 })).rejects.toThrow(
+    'Lookup budget exceeded at d/b',
+  )
+  expect(calls).toEqual(['d/a'])
+})
+
+test('diamond imports memoize record lookups', async () => {
+  const root = { import: [['d/a'], ['d/b']] }
+  const { fetcher, calls } = makeFetcher({
+    'd/a': JSON.stringify({ import: 'd/shared', a: true }),
+    'd/b': JSON.stringify({ import: 'd/shared', b: true }),
+    'd/shared': JSON.stringify({ shared: true }),
+  })
+  const expanded = await expandImports(root, fetcher)
+  expect(expanded.shared).toBe(true)
+  expect(calls).toEqual(['d/a', 'd/shared', 'd/b'])
+})
+
+test('selected map branch does not evaluate unrelated imports or delegates', async () => {
+  const root = {
+    map: {
+      www: { nostr: 'selected' },
+      other: { delegate: 'dd/missing' },
+      wildcard: { import: 'd/also-missing' },
+    },
+  }
+  const { fetcher, calls } = makeFetcher({})
+  const selected = await resolveNamecoinRecord('d/example', root, 'www', fetcher)
+  expect(selected.nostr).toBe('selected')
+  expect(calls).toEqual([])
 })
