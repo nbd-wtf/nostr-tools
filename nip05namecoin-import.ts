@@ -219,8 +219,10 @@ class NamecoinTraversal {
     if (!isPlainObject(obj.map)) throw new NamecoinTraversalError(`map item for ${currentName} must be an object`)
 
     const label = selector[selector.length - 1]
-    const exact = obj.map[label] === null ? undefined : obj.map[label]
-    const wildcard = obj.map['*'] === null ? undefined : obj.map['*']
+    const exact =
+      Object.prototype.hasOwnProperty.call(obj.map, label) && obj.map[label] !== null ? obj.map[label] : undefined
+    const wildcard =
+      Object.prototype.hasOwnProperty.call(obj.map, '*') && obj.map['*'] !== null ? obj.map['*'] : undefined
     const child = exact ?? wildcard
     if (child === undefined) {
       throw new NamecoinTraversalError(`Subdomain selector not found for ${currentName}: ${selector.join('.')}`)

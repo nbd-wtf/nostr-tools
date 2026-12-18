@@ -186,6 +186,17 @@ test('selector falls back to wildcard', async () => {
   expect((await expandImports(root, fetcher)).tag).toBe('wildcard-hit')
 })
 
+test('map selection only uses own properties for valid special labels', async () => {
+  const { fetcher } = makeFetcher({})
+  const wildcardOnly = { map: { '*': { selected: 'wildcard' } } }
+  for (const label of ['constructor', '__proto__']) {
+    expect((await resolveNamecoinRecord('d/example', wildcardOnly, label, fetcher)).selected).toBe('wildcard')
+  }
+
+  const ownProto = JSON.parse('{"map":{"*":{"selected":"wildcard"},"__proto__":{"selected":"exact-proto"}}}')
+  expect((await resolveNamecoinRecord('d/example', ownProto, '__proto__', fetcher)).selected).toBe('exact-proto')
+})
+
 test('default map supplies apex fields but is not a subdomain wildcard or ancestor fallback', async () => {
   const root = { map: { '': { ancestor: true, shared: 'default' }, www: { shared: 'www' } } }
   const { fetcher } = makeFetcher({})
