@@ -5,9 +5,11 @@ import {
   isValidIdentifier,
   isDotBit,
   queryProfile,
+  isValid,
   useWebSocketImplementation,
   extractNostrFromValue,
   DEFAULT_ELECTRUMX_SERVERS,
+  NAMECOIN_LOOKUP_TIMEOUT_MS,
 } from './nip05namecoin.ts'
 
 useWebSocketImplementation(MockWebSocket)
@@ -53,6 +55,10 @@ test('DEFAULT_ELECTRUMX_SERVERS is a non-empty list of wss-ready endpoints', () 
 test('DEFAULT_ELECTRUMX_SERVERS includes both CA-validated testls endpoints', () => {
   expect(DEFAULT_ELECTRUMX_SERVERS).toContainEqual({ host: 'electrumx.testls.space', port: 50004 })
   expect(DEFAULT_ELECTRUMX_SERVERS).toContainEqual({ host: 'electrumx2.testls.space', port: 50014 })
+})
+
+test('default whole-lookup timeout matches current Amethyst', () => {
+  expect(NAMECOIN_LOOKUP_TIMEOUT_MS).toBe(40_000)
 })
 
 // ---------------------------------------------------------------------------
@@ -169,6 +175,16 @@ function pushData(out: number[], bytes: Uint8Array) {
   for (let i = 0; i < n; i++) out.push(bytes[i])
 }
 
+function buildNameFirstUpdateHex(name: string, value: string): string {
+  const enc = new TextEncoder()
+  const script: number[] = [0x52]
+  pushData(script, enc.encode(name))
+  pushData(script, enc.encode('random-salt'))
+  pushData(script, enc.encode(value))
+  script.push(0x6d, 0x6d, 0x75)
+  return toHex(new Uint8Array(script))
+}
+
 function toHex(bytes: Uint8Array): string {
   let s = ''
   for (const b of bytes) s += b.toString(16).padStart(2, '0')
@@ -195,11 +211,17 @@ function buildNameUpdateHex(name: string, value: string): string {
   return toHex(new Uint8Array(script))
 }
 
-function startFakeElectrumX(port: number, name: string, valueJSON: string, pickHeight = 800_000) {
+function startFakeElectrumX(
+  port: number,
+  name: string,
+  valueJSON: string,
+  pickHeight = 800_000,
+  buildScript: (name: string, value: string) => string = buildNameUpdateHex,
+) {
   const url = `wss://mock-electrumx.example:${port}`
   const server = new Server(url)
   const fakeTxHash = '0'.repeat(64)
-  const fakeHex = buildNameUpdateHex(name, valueJSON)
+  const fakeHex = buildScript(name, valueJSON)
 
   server.on('connection', socket => {
     socket.on('message', (raw: any) => {
@@ -253,6 +275,25 @@ test('queryProfile: resolves a bare .bit name via a mocked ElectrumX server', as
   }
 })
 
+test('queryProfile: resolves a NAME_FIRSTUPDATE record and verifies pubkey case-insensitively', async () => {
+  const pk = 'A'.repeat(64)
+  const port = 51008
+  const fake = startFakeElectrumX(
+    port,
+    'd/firstupdate',
+    JSON.stringify({ nostr: pk }),
+    800_000,
+    buildNameFirstUpdateHex,
+  )
+  try {
+    const servers = [{ host: 'mock-electrumx.example', port }]
+    expect(await queryProfile('firstupdate.bit', servers)).toEqual({ pubkey: pk.toLowerCase() })
+    expect(await isValid(pk.toUpperCase(), 'firstupdate.bit', servers)).toBeTrue()
+  } finally {
+    fake.stop()
+  }
+})
+
 test('queryProfile: resolves alice@example.bit via extended names map', async () => {
   const pk = '8'.repeat(64)
   const name = 'd/exampletwo'
@@ -275,6 +316,24 @@ test('queryProfile: resolves alice@example.bit via extended names map', async ()
 test('queryProfile: returns null for non-namecoin identifiers', async () => {
   const got = await queryProfile('alice@example.com', [{ host: 'unused', port: 1 }])
   expect(got).toBeNull()
+})
+
+test('queryProfile: whole-lookup deadline bounds a stalled RPC socket', async () => {
+  const port = 51009
+  const server = new Server(`wss://mock-electrumx.example:${port}`)
+  server.on('connection', socket => {
+    socket.on('message', () => {
+      // Deliberately never answer: the deadline must reject and close.
+    })
+  })
+  try {
+    const started = Date.now()
+    const got = await queryProfile('stalled.bit', [{ host: 'mock-electrumx.example', port }], 30)
+    expect(got).toBeNull()
+    expect(Date.now() - started).toBeLessThan(2_000)
+  } finally {
+    server.stop()
+  }
 })
 
 /**

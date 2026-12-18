@@ -100,6 +100,9 @@ export const DEFAULT_ELECTRUMX_SERVERS: ElectrumXServer[] = [
 /** Blocks until a Namecoin name expires (~250 days). */
 const NAME_EXPIRE_DEPTH = 36000
 
+/** Whole-lookup budget, including fallback servers and imported names. */
+export const NAMECOIN_LOOKUP_TIMEOUT_MS = 40_000
+
 const HEX_PUBKEY_RE = /^[0-9a-fA-F]{64}$/
 
 /**
@@ -185,11 +188,13 @@ function parseIdentifier(raw: string): ParsedIdentifier | null {
 export async function queryProfile(
   identifier: string,
   servers: ElectrumXServer[] = DEFAULT_ELECTRUMX_SERVERS,
+  timeoutMs: number = NAMECOIN_LOOKUP_TIMEOUT_MS,
 ): Promise<ProfilePointer | null> {
   const parsed = parseIdentifier(identifier)
-  if (!parsed) return null
+  if (!parsed || !Number.isFinite(timeoutMs) || timeoutMs <= 0) return null
+  const deadline = Date.now() + timeoutMs
 
-  const valueJSON = await nameShowWithFallback(parsed.namecoinName, servers)
+  const valueJSON = await nameShowWithFallback(parsed.namecoinName, servers, deadline)
   if (!valueJSON) return null
 
   // Parse the on-chain value, then expand any ifa-0001 `import` items
@@ -206,7 +211,7 @@ export async function queryProfile(
 
   const importFetcher: NameValueFetcher = async (importedName: string) => {
     try {
-      return await nameShowWithFallback(importedName, servers)
+      return await nameShowWithFallback(importedName, servers, deadline)
     } catch {
       // Best-effort: import failures contribute nothing (matches
       // Amethyst's NamecoinNameResolver.expandImportsIfPresent).
@@ -228,9 +233,14 @@ export async function queryProfile(
  * Like `nip05.isValid` but for `.bit` identifiers. Returns `false` on
  * any lookup failure.
  */
-export async function isValid(pubkey: string, identifier: string): Promise<boolean> {
-  const res = await queryProfile(identifier)
-  return res ? res.pubkey === pubkey : false
+export async function isValid(
+  pubkey: string,
+  identifier: string,
+  servers?: ElectrumXServer[],
+  timeoutMs?: number,
+): Promise<boolean> {
+  const res = await queryProfile(identifier, servers, timeoutMs)
+  return res ? res.pubkey.toLowerCase() === pubkey.toLowerCase() : false
 }
 
 // ---------------------------------------------------------------------------
@@ -239,6 +249,7 @@ export async function isValid(pubkey: string, identifier: string): Promise<boole
 
 /** Namecoin script opcodes used by the name-index script. */
 const OP_NAME_UPDATE = 0x53 // OP_3, repurposed by Namecoin as OP_NAME_UPDATE
+const OP_NAME_FIRSTUPDATE = 0x52 // OP_2, repurposed by Namecoin as OP_NAME_FIRSTUPDATE
 const OP_2DROP = 0x6d
 const OP_DROP = 0x75
 const OP_RETURN = 0x6a
@@ -254,11 +265,15 @@ const textEncoder = new TextEncoder()
  * also if every server errored out (we don't distinguish those in the
  * public API).
  */
-async function nameShowWithFallback(name: string, servers: ElectrumXServer[]): Promise<string | null> {
+async function nameShowWithFallback(
+  name: string,
+  servers: ElectrumXServer[],
+  deadline: number,
+): Promise<string | null> {
   let foundDefinitiveMiss = false
   for (const srv of servers) {
     try {
-      const val = await nameShow(name, srv)
+      const val = await nameShow(name, srv, deadline)
       return val // may be null if server said "no such name"
     } catch (err) {
       if (err instanceof NameMissError) {
@@ -284,7 +299,7 @@ class NameMissError extends Error {}
  * Throws on transport-level failures so the caller can try the next
  * server.
  */
-async function nameShow(name: string, srv: ElectrumXServer): Promise<string | null> {
+async function nameShow(name: string, srv: ElectrumXServer, deadline: number): Promise<string | null> {
   if (!_WebSocket) {
     throw new Error(
       'nip05namecoin: no WebSocket implementation available. In Node < 22, call useWebSocketImplementation(impl).',
@@ -294,33 +309,38 @@ async function nameShow(name: string, srv: ElectrumXServer): Promise<string | nu
   const url = buildWSSUrl(srv)
   const rpc = new RPC(new _WebSocket(url))
   try {
-    await rpc.opened
+    await withDeadline(rpc.opened, deadline)
 
     // 1. Negotiate protocol version. Response discarded; we only
     //    care the socket is alive.
-    await rpc.call('server.version', ['nostr-tools/nip05namecoin', '1.4'])
+    await withDeadline(rpc.call('server.version', ['nostr-tools/nip05namecoin', '1.4']), deadline)
 
     // 2. Ask for the name's transaction history.
     const script = buildNameIndexScript(textEncoder.encode(name))
     const scriptHash = electrumScriptHash(script)
-    const history = await rpc.call<Array<{ tx_hash: string; height: number }>>('blockchain.scripthash.get_history', [
-      scriptHash,
-    ])
+    const history = await withDeadline(
+      rpc.call<Array<{ tx_hash: string; height: number }>>('blockchain.scripthash.get_history', [scriptHash]),
+      deadline,
+    )
     if (!history || history.length === 0) throw new NameMissError()
     const latest = history[history.length - 1]
 
     // 3. Fetch the full (verbose) transaction.
-    const tx = await rpc.call<{ vout: Array<{ scriptPubKey?: { hex?: string } }> }>('blockchain.transaction.get', [
-      latest.tx_hash,
-      true,
-    ])
+    const tx = await withDeadline(
+      rpc.call<{ vout: Array<{ scriptPubKey?: { hex?: string } }> }>('blockchain.transaction.get', [
+        latest.tx_hash,
+        true,
+      ]),
+      deadline,
+    )
 
     // 4. Get current block height for expiry check.
     let currentHeight = 0
     try {
-      const header = await rpc.call<{ height?: number }>('blockchain.headers.subscribe', [])
+      const header = await withDeadline(rpc.call<{ height?: number }>('blockchain.headers.subscribe', []), deadline)
       if (header && typeof header.height === 'number') currentHeight = header.height
-    } catch {
+    } catch (error) {
+      if (error instanceof LookupTimeoutError) throw error
       // Non-fatal: just skip the expiry check.
     }
 
@@ -332,6 +352,22 @@ async function nameShow(name: string, srv: ElectrumXServer): Promise<string | nu
     return extractNameValue(tx.vout, name)
   } finally {
     rpc.close()
+  }
+}
+
+class LookupTimeoutError extends Error {}
+
+async function withDeadline<T>(promise: Promise<T>, deadline: number): Promise<T> {
+  const remaining = deadline - Date.now()
+  if (remaining <= 0) throw new LookupTimeoutError('Namecoin lookup timed out')
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new LookupTimeoutError('Namecoin lookup timed out')), remaining)
+  })
+  try {
+    return await Promise.race([promise, timeout])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
   }
 }
 
@@ -349,10 +385,15 @@ class RPC {
 
   constructor(ws: WebSocket) {
     this.ws = ws
+    let didOpen = false
     this.opened = new Promise((resolve, reject) => {
-      ws.addEventListener('open', () => resolve())
+      ws.addEventListener('open', () => {
+        didOpen = true
+        resolve()
+      })
       ws.addEventListener('error', () => reject(new Error('websocket error')))
       ws.addEventListener('close', () => {
+        if (!didOpen) reject(new Error('websocket closed before opening'))
         // Reject any outstanding calls.
         for (const p of this.pending.values()) p.reject(new Error('websocket closed'))
         this.pending.clear()
@@ -449,7 +490,7 @@ function electrumScriptHash(script: Uint8Array): string {
 function extractNameValue(vouts: Array<{ scriptPubKey?: { hex?: string } }>, name: string): string | null {
   for (const vout of vouts || []) {
     const hex = vout?.scriptPubKey?.hex
-    if (!hex || !hex.startsWith('53')) continue // not a NAME_UPDATE
+    if (!hex || (!hex.startsWith('53') && !hex.startsWith('52'))) continue
     let bytes: Uint8Array
     try {
       bytes = hexToBytes(hex)
@@ -463,13 +504,20 @@ function extractNameValue(vouts: Array<{ scriptPubKey?: { hex?: string } }>, nam
   return null
 }
 
-/** Parse a NAME_UPDATE output script. */
+/** Parse a NAME_UPDATE or NAME_FIRSTUPDATE output script. */
 function parseNameScript(script: Uint8Array): { name: string; value: string } | null {
-  if (script.length === 0 || script[0] !== OP_NAME_UPDATE) return null
+  if (script.length === 0 || (script[0] !== OP_NAME_UPDATE && script[0] !== OP_NAME_FIRSTUPDATE)) return null
+  const op = script[0]
   let pos = 1
   const nameRead = readPushData(script, pos)
   if (!nameRead) return null
   pos = nameRead.next
+  // FIRSTUPDATE carries <name> <rand> <value>; UPDATE omits <rand>.
+  if (op === OP_NAME_FIRSTUPDATE) {
+    const randRead = readPushData(script, pos)
+    if (!randRead) return null
+    pos = randRead.next
+  }
   const valueRead = readPushData(script, pos)
   if (!valueRead) return null
   const decoder = new TextDecoder('utf-8', { fatal: false })

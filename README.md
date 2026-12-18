@@ -444,6 +444,8 @@ npm install ws
 
 The Node module refuses to connect to hostnames without an explicit public-CA or per-host pin policy; see its docstring for how to register a private ElectrumX server.
 
+Lookups have a 40-second whole-resolution deadline by default, covering connection attempts, server fallback, and imported names. Pass a third `timeoutMs` argument to `queryProfile` to tune it. Both `NAME_UPDATE` and `NAME_FIRSTUPDATE` outputs are supported.
+
 Both modules transparently follow [ifa-0001](https://github.com/namecoin/proposals/blob/master/ifa-0001.md) `import` chains: if a `.bit` record's value JSON has an `"import"` item (string shorthand or canonical array-of-arrays, with optional subdomain selector), the resolver fetches the referenced names through the same server pool, recursively up to 4 levels deep, then merges the imported items with the importing object's items taking precedence. Cycles are broken automatically; failed imports contribute nothing without aborting the lookup. Records without an `"import"` key short-circuit — no extra I/O.
 
 ### Including NIP-07 types

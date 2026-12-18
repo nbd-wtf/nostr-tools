@@ -55,16 +55,25 @@ import type { ProfilePointer } from './nip19.ts'
  * Note: `install()` or `installPinnedWebSocket()` must be called
  * before the first invocation. They are idempotent and cheap.
  */
-export function queryProfile(identifier: string, servers?: ElectrumXServer[]): Promise<ProfilePointer | null> {
-  return coreQueryProfile(identifier, servers)
+export function queryProfile(
+  identifier: string,
+  servers?: ElectrumXServer[],
+  timeoutMs?: number,
+): Promise<ProfilePointer | null> {
+  return coreQueryProfile(identifier, servers, timeoutMs)
 }
 
 /**
  * Node-bound version of {@link coreIsValid}. See {@link queryProfile}
  * for the install-first requirement.
  */
-export function isValid(pubkey: string, identifier: string): Promise<boolean> {
-  return coreIsValid(pubkey, identifier)
+export function isValid(
+  pubkey: string,
+  identifier: string,
+  servers?: ElectrumXServer[],
+  timeoutMs?: number,
+): Promise<boolean> {
+  return coreIsValid(pubkey, identifier, servers, timeoutMs)
 }
 
 // Re-export identifier predicates and the server list so callers that
@@ -74,6 +83,7 @@ export {
   isDotBit,
   extractNostrFromValue,
   DEFAULT_ELECTRUMX_SERVERS,
+  NAMECOIN_LOOKUP_TIMEOUT_MS,
   type ElectrumXServer,
 } from './nip05namecoin.ts'
 
