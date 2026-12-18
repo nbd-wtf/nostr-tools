@@ -1,3 +1,5 @@
+/* global WebSocket */
+
 /**
  * NIP-05 resolution for Namecoin `.bit` identifiers.
  *
@@ -109,6 +111,9 @@ const NAME_EXPIRE_DEPTH = 36000
 
 /** Whole-lookup budget, including fallback servers and imported names. */
 export const NAMECOIN_LOOKUP_TIMEOUT_MS = 40_000
+
+/** Delay before racing the next ElectrumX server when its predecessor stalls. */
+export const NAMECOIN_HEDGE_DELAY_MS = 1_500
 
 const HEX_PUBKEY_RE = /^[0-9a-fA-F]{64}$/
 
@@ -289,33 +294,94 @@ const OP_PUSHDATA4 = 0x4e
 const textEncoder = new TextEncoder()
 
 /**
- * Try each server in order until one returns the raw JSON value for
- * `name`. Returns `null` if the name was definitively not found, and
- * also if every server errored out (we don't distinguish those in the
- * public API).
+ * Race servers with staggered starts until one returns the raw JSON value.
+ * A failed server starts the next one immediately; a stalled server starts
+ * it after the hedge delay. A negative answer stops new attempts but gives
+ * already-running attempts one hedge interval to produce a slower positive
+ * answer. Losing sockets are closed when the race settles.
  */
 async function nameShowWithFallback(
   name: string,
   servers: ElectrumXServer[],
   deadline: number,
 ): Promise<string | null> {
-  let foundDefinitiveMiss = false
-  for (const srv of servers) {
-    try {
-      const val = await nameShow(name, srv, deadline)
-      return val // may be null if server said "no such name"
-    } catch (err) {
-      if (err instanceof NameMissError) {
-        foundDefinitiveMiss = true
-        // Keep trying other servers: a definitive miss from one server
-        // is only authoritative if they agree.
-        continue
-      }
-      // Transport error — try next server.
+  let nextIndex = 0
+  let running = 0
+  let negative = false
+  let settled = false
+  let negativeTimer: ReturnType<typeof setTimeout> | undefined
+  const hedgeTimers = new Set<ReturnType<typeof setTimeout>>()
+  const controllers = new Set<AbortController>()
+
+  let finish!: (value: string | null) => void
+  const answer = new Promise<string | null>(resolve => {
+    finish = value => {
+      if (settled) return
+      settled = true
+      if (negativeTimer !== undefined) clearTimeout(negativeTimer)
+      for (const timer of hedgeTimers) clearTimeout(timer)
+      hedgeTimers.clear()
+      for (const controller of controllers) controller.abort()
+      controllers.clear()
+      resolve(value)
     }
+  })
+
+  const settleIfDone = () => {
+    if (running > 0 || (!negative && nextIndex < servers.length)) return
+    finish(null)
   }
-  if (foundDefinitiveMiss) return null
-  return null
+
+  const startNext = () => {
+    if (settled || negative || nextIndex >= servers.length) return
+    if (Date.now() >= deadline) {
+      finish(null)
+      return
+    }
+
+    const srv = servers[nextIndex++]
+    const controller = new AbortController()
+    controllers.add(controller)
+    running++
+
+    const hedgeTimer = setTimeout(() => {
+      hedgeTimers.delete(hedgeTimer)
+      startNext()
+    }, NAMECOIN_HEDGE_DELAY_MS)
+    hedgeTimers.add(hedgeTimer)
+
+    nameShow(name, srv, deadline, controller.signal).then(
+      value => {
+        clearTimeout(hedgeTimer)
+        hedgeTimers.delete(hedgeTimer)
+        if (settled) return
+        finish(value)
+      },
+      error => {
+        clearTimeout(hedgeTimer)
+        hedgeTimers.delete(hedgeTimer)
+        controllers.delete(controller)
+        if (settled) return
+        running--
+
+        if (error instanceof NameMissError) {
+          const firstNegative = !negative
+          negative = true
+          if (firstNegative && running > 0) {
+            negativeTimer = setTimeout(() => finish(null), NAMECOIN_HEDGE_DELAY_MS)
+          }
+        } else {
+          // Transport error or malformed server response: try the next server.
+          startNext()
+        }
+        settleIfDone()
+      },
+    )
+  }
+
+  startNext()
+  settleIfDone()
+  return answer
 }
 
 class NameMissError extends Error {}
@@ -328,7 +394,12 @@ class NameMissError extends Error {}
  * Throws on transport-level failures so the caller can try the next
  * server.
  */
-async function nameShow(name: string, srv: ElectrumXServer, deadline: number): Promise<string | null> {
+async function nameShow(
+  name: string,
+  srv: ElectrumXServer,
+  deadline: number,
+  signal?: AbortSignal,
+): Promise<string | null> {
   if (!_WebSocket) {
     throw new Error(
       'nip05namecoin: no WebSocket implementation available. In Node < 22, call useWebSocketImplementation(impl).',
@@ -337,12 +408,14 @@ async function nameShow(name: string, srv: ElectrumXServer, deadline: number): P
 
   const url = buildWSSUrl(srv)
   const rpc = new RPC(new _WebSocket(url))
+  const abort = () => rpc.close()
+  signal?.addEventListener('abort', abort, { once: true })
   try {
-    await withDeadline(rpc.opened, deadline)
+    await withDeadline(rpc.opened, deadline, signal)
 
     // 1. Negotiate protocol version. Response discarded; we only
     //    care the socket is alive.
-    await withDeadline(rpc.call('server.version', ['nostr-tools/nip05namecoin', '1.4']), deadline)
+    await withDeadline(rpc.call('server.version', ['nostr-tools/nip05namecoin', '1.4']), deadline, signal)
 
     // 2. Ask for the name's transaction history.
     const script = buildNameIndexScript(textEncoder.encode(name))
@@ -350,6 +423,7 @@ async function nameShow(name: string, srv: ElectrumXServer, deadline: number): P
     const history = await withDeadline(
       rpc.call<Array<{ tx_hash: string; height: number }>>('blockchain.scripthash.get_history', [scriptHash]),
       deadline,
+      signal,
     )
     if (!history || history.length === 0) throw new NameMissError()
     const latest = history[history.length - 1]
@@ -361,42 +435,58 @@ async function nameShow(name: string, srv: ElectrumXServer, deadline: number): P
         true,
       ]),
       deadline,
+      signal,
     )
 
     // 4. Get current block height for expiry check.
     let currentHeight = 0
     try {
-      const header = await withDeadline(rpc.call<{ height?: number }>('blockchain.headers.subscribe', []), deadline)
+      const header = await withDeadline(
+        rpc.call<{ height?: number }>('blockchain.headers.subscribe', []),
+        deadline,
+        signal,
+      )
       if (header && typeof header.height === 'number') currentHeight = header.height
     } catch (error) {
-      if (error instanceof LookupTimeoutError) throw error
+      if (error instanceof LookupTimeoutError || error instanceof LookupCancelledError) throw error
       // Non-fatal: just skip the expiry check.
     }
 
     if (currentHeight > 0 && latest.height > 0 && currentHeight - latest.height >= NAME_EXPIRE_DEPTH) {
-      // Expired — treat as a miss.
-      return null
+      throw new NameMissError()
     }
 
-    return extractNameValue(tx.vout, name)
+    const value = extractNameValue(tx.vout, name)
+    if (value === null) throw new Error('ElectrumX transaction does not contain the requested name')
+    return value
   } finally {
+    signal?.removeEventListener('abort', abort)
     rpc.close()
   }
 }
 
 class LookupTimeoutError extends Error {}
+class LookupCancelledError extends Error {}
 
-async function withDeadline<T>(promise: Promise<T>, deadline: number): Promise<T> {
+async function withDeadline<T>(promise: Promise<T>, deadline: number, signal?: AbortSignal): Promise<T> {
   const remaining = deadline - Date.now()
   if (remaining <= 0) throw new LookupTimeoutError('Namecoin lookup timed out')
+  if (signal?.aborted) throw new LookupCancelledError('Namecoin lookup cancelled')
   let timer: ReturnType<typeof setTimeout> | undefined
+  let onAbort: (() => void) | undefined
   const timeout = new Promise<never>((_resolve, reject) => {
     timer = setTimeout(() => reject(new LookupTimeoutError('Namecoin lookup timed out')), remaining)
   })
+  const cancelled = new Promise<never>((_resolve, reject) => {
+    if (!signal) return
+    onAbort = () => reject(new LookupCancelledError('Namecoin lookup cancelled'))
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
   try {
-    return await Promise.race([promise, timeout])
+    return await Promise.race([promise, timeout, cancelled])
   } finally {
     if (timer !== undefined) clearTimeout(timer)
+    if (signal && onAbort) signal.removeEventListener('abort', onAbort)
   }
 }
 
@@ -406,11 +496,13 @@ function buildWSSUrl(srv: ElectrumXServer): string {
 }
 
 /** Minimal JSON-RPC-2.0 over WebSocket, one in-flight call at a time. */
+type RPCPending = { resolve: (v: unknown) => void; reject: (e: Error) => void }
+
 class RPC {
   opened: Promise<void>
   private ws: WebSocket
   private id = 0
-  private pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>()
+  private pending = new Map<number, RPCPending>()
 
   constructor(ws: WebSocket) {
     this.ws = ws

@@ -439,7 +439,7 @@ npm install ws
 
 The Node module refuses to connect to hostnames without an explicit public-CA or per-host pin policy; see its docstring for how to register a private ElectrumX server.
 
-Lookups have a 40-second whole-resolution deadline by default, covering connection attempts, server fallback, and imported names. Pass a third `timeoutMs` argument to `queryProfile` to tune it. Both `NAME_UPDATE` and `NAME_FIRSTUPDATE` outputs are supported.
+Lookups have a 40-second whole-resolution deadline by default, covering connection attempts, server fallback, and imported names. Pass a third `timeoutMs` argument to `queryProfile` to tune it. A stalled server is hedged after 1.5 seconds; failed servers hand over immediately, and losing sockets are closed. A fast negative answer waits briefly for already-running servers so a slower positive record can win. Both `NAME_UPDATE` and `NAME_FIRSTUPDATE` outputs are supported.
 
 Both modules traverse [ifa-0001](https://github.com/namecoin/proposals/blob/master/ifa-0001.md) `import` references, ncdns `delegate` targets, default maps, and DNS-ordered subdomain `map` paths. Direct items win, then the first import; a delegate exclusively replaces its local record. Only the selected map branch is evaluated. Failed or malformed references, cycles, and exhausted bounds fail closed (return `null`) instead of falling back to a local pubkey. Each resolution is limited to 16 backend lookups and a combined reference/map depth of 16, with lookup memoization for diamond-shaped references.
 

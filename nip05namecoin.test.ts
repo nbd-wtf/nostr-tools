@@ -10,6 +10,7 @@ import {
   extractNostrFromValue,
   DEFAULT_ELECTRUMX_SERVERS,
   NAMECOIN_LOOKUP_TIMEOUT_MS,
+  NAMECOIN_HEDGE_DELAY_MS,
 } from './nip05namecoin.ts'
 
 useWebSocketImplementation(MockWebSocket)
@@ -59,6 +60,10 @@ test('DEFAULT_ELECTRUMX_SERVERS includes both CA-validated testls endpoints', ()
 
 test('default whole-lookup timeout matches current Amethyst', () => {
   expect(NAMECOIN_LOOKUP_TIMEOUT_MS).toBe(40_000)
+})
+
+test('default ElectrumX hedge delay matches current Amethyst', () => {
+  expect(NAMECOIN_HEDGE_DELAY_MS).toBe(1_500)
 })
 
 // ---------------------------------------------------------------------------
@@ -236,6 +241,8 @@ function startFakeElectrumX(
   valueJSON: string,
   pickHeight = 800_000,
   buildScript: (name: string, value: string) => string = buildNameUpdateHex,
+  historyDelayMs = 0,
+  historyEmpty = false,
 ) {
   const url = `wss://mock-electrumx.example:${port}`
   const server = new Server(url)
@@ -258,7 +265,7 @@ function startFakeElectrumX(
           result = ['ElectrumX 1.16.0', '1.4']
           break
         case 'blockchain.scripthash.get_history':
-          result = [{ tx_hash: fakeTxHash, height: pickHeight }]
+          result = historyEmpty ? [] : [{ tx_hash: fakeTxHash, height: pickHeight }]
           break
         case 'blockchain.transaction.get':
           result = {
@@ -273,7 +280,12 @@ function startFakeElectrumX(
           result = { height: pickHeight + 10, hex: '' }
           break
       }
-      socket.send(JSON.stringify({ jsonrpc: '2.0', id, result }))
+      const response = JSON.stringify({ jsonrpc: '2.0', id, result })
+      if (method === 'blockchain.scripthash.get_history' && historyDelayMs > 0) {
+        setTimeout(() => socket.send(response), historyDelayMs)
+      } else {
+        socket.send(response)
+      }
     })
   })
 
@@ -539,5 +551,75 @@ test('queryProfile: falls back to the second server on transport error', async (
     expect(got).toEqual({ pubkey: pk })
   } finally {
     fake2.stop()
+  }
+})
+
+test('queryProfile: a stalled server is hedged and its losing socket is closed', async () => {
+  const pk = 'a'.repeat(64)
+  const name = 'd/hedged'
+  const stalledPort = 51012
+  const healthyPort = 51013
+  const stalled = new Server(`wss://mock-electrumx.example:${stalledPort}`)
+  let markClosed!: () => void
+  const closed = new Promise<void>(resolve => {
+    markClosed = resolve
+  })
+  stalled.on('connection', socket => {
+    socket.on('close', () => markClosed())
+    socket.on('message', () => {
+      // Deliberately never answer.
+    })
+  })
+  const healthy = startFakeElectrumX(healthyPort, name, JSON.stringify({ nostr: pk }))
+  try {
+    const started = Date.now()
+    const got = await queryProfile(
+      'hedged.bit',
+      [
+        { host: 'mock-electrumx.example', port: stalledPort },
+        { host: 'mock-electrumx.example', port: healthyPort },
+      ],
+      5_000,
+    )
+    const elapsed = Date.now() - started
+    expect(got).toEqual({ pubkey: pk })
+    expect(elapsed).toBeGreaterThanOrEqual(1_400)
+    expect(elapsed).toBeLessThan(4_000)
+    await expect(
+      Promise.race([closed.then(() => true), new Promise<false>(resolve => setTimeout(() => resolve(false), 1_000))]),
+    ).resolves.toBeTrue()
+  } finally {
+    stalled.stop()
+    healthy.stop()
+  }
+})
+
+test('queryProfile: a slower record beats a fast negative answer', async () => {
+  const pk = 'b'.repeat(64)
+  const name = 'd/hedgednegative'
+  const slowPort = 51014
+  const emptyPort = 51015
+  const slowHolder = startFakeElectrumX(
+    slowPort,
+    name,
+    JSON.stringify({ nostr: pk }),
+    800_000,
+    buildNameUpdateHex,
+    1_700,
+  )
+  const fastEmpty = startFakeElectrumX(emptyPort, name, '{}', 800_000, buildNameUpdateHex, 0, true)
+  try {
+    const got = await queryProfile(
+      'hedgednegative.bit',
+      [
+        { host: 'mock-electrumx.example', port: slowPort },
+        { host: 'mock-electrumx.example', port: emptyPort },
+      ],
+      5_000,
+    )
+    expect(got).toEqual({ pubkey: pk })
+  } finally {
+    slowHolder.stop()
+    fastEmpty.stop()
   }
 })
