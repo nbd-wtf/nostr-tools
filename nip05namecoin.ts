@@ -39,12 +39,10 @@
  * combined with a custom `tls` agent that pins the server's
  * self-signed certificate.
  *
- * The shipped {@link DEFAULT_ELECTRUMX_SERVERS} list points at the
- * two long-running public Namecoin ElectrumX operators, both of
- * which serve self-signed certs today. In a browser those will
- * therefore fail TLS until either operator switches to a CA-issued
- * cert or the caller provides a WebSocket implementation that
- * trusts the pinned cert.
+ * The shipped {@link DEFAULT_ELECTRUMX_SERVERS} list includes two
+ * CA-validated endpoints that work in browsers and one self-signed
+ * operator (also available by IP) that requires a pinned WebSocket
+ * implementation. The Node companion handles both policies.
  */
 
 import { sha256 } from '@noble/hashes/sha2.js'
@@ -87,14 +85,14 @@ export type ElectrumXServer = {
 /**
  * Default list of Namecoin ElectrumX WSS endpoints, tried in order.
  *
- * Note: both operators serve **self-signed** TLS certificates as of
- * this writing. Browsers will refuse the handshake. In Node, supply
- * a WebSocket implementation (via {@link useWebSocketImplementation})
- * that trusts the pinned certs — see the README — or run your own
- * ElectrumX instance with a CA-issued cert.
+ * The `testls.space` endpoints use publicly trusted certificates.
+ * `nmc2.bitcoins.sk` uses a self-signed certificate, so browsers will
+ * refuse it; the Node companion trusts its certificate by pin.
  */
 export const DEFAULT_ELECTRUMX_SERVERS: ElectrumXServer[] = [
   { host: 'electrumx.testls.space', port: 50004 },
+  // nginx terminates this CA-validated WSS endpoint on port 50014.
+  { host: 'electrumx2.testls.space', port: 50014 },
   { host: 'nmc2.bitcoins.sk', port: 57004 },
   { host: '46.229.238.187', port: 57004 },
 ]
@@ -305,18 +303,17 @@ async function nameShow(name: string, srv: ElectrumXServer): Promise<string | nu
     // 2. Ask for the name's transaction history.
     const script = buildNameIndexScript(textEncoder.encode(name))
     const scriptHash = electrumScriptHash(script)
-    const history = await rpc.call<Array<{ tx_hash: string; height: number }>>(
-      'blockchain.scripthash.get_history',
-      [scriptHash],
-    )
+    const history = await rpc.call<Array<{ tx_hash: string; height: number }>>('blockchain.scripthash.get_history', [
+      scriptHash,
+    ])
     if (!history || history.length === 0) throw new NameMissError()
     const latest = history[history.length - 1]
 
     // 3. Fetch the full (verbose) transaction.
-    const tx = await rpc.call<{ vout: Array<{ scriptPubKey?: { hex?: string } }> }>(
-      'blockchain.transaction.get',
-      [latest.tx_hash, true],
-    )
+    const tx = await rpc.call<{ vout: Array<{ scriptPubKey?: { hex?: string } }> }>('blockchain.transaction.get', [
+      latest.tx_hash,
+      true,
+    ])
 
     // 4. Get current block height for expiry check.
     let currentHeight = 0
@@ -511,11 +508,7 @@ function readPushData(script: Uint8Array, pos: number): { data: Uint8Array; next
   }
   if (op === OP_PUSHDATA4) {
     if (pos + 5 > script.length) return null
-    const length =
-      script[pos + 1] |
-      (script[pos + 2] << 8) |
-      (script[pos + 3] << 16) |
-      (script[pos + 4] << 24)
+    const length = script[pos + 1] | (script[pos + 2] << 8) | (script[pos + 3] << 16) | (script[pos + 4] << 24)
     const end = pos + 5 + length
     if (end < 0 || end > script.length) return null
     return { data: script.slice(pos + 5, end), next: end }
@@ -642,9 +635,7 @@ function extractFromIdentityObject(
     const underscore = (names as Record<string, unknown>)['_']
     if (typeof underscore === 'string' && HEX_PUBKEY_RE.test(underscore)) {
       const relays = extractRelays(obj, underscore)
-      return relays
-        ? { pubkey: underscore.toLowerCase(), relays }
-        : { pubkey: underscore.toLowerCase() }
+      return relays ? { pubkey: underscore.toLowerCase(), relays } : { pubkey: underscore.toLowerCase() }
     }
   }
 

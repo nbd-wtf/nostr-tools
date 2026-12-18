@@ -50,6 +50,11 @@ test('DEFAULT_ELECTRUMX_SERVERS is a non-empty list of wss-ready endpoints', () 
   }
 })
 
+test('DEFAULT_ELECTRUMX_SERVERS includes both CA-validated testls endpoints', () => {
+  expect(DEFAULT_ELECTRUMX_SERVERS).toContainEqual({ host: 'electrumx.testls.space', port: 50004 })
+  expect(DEFAULT_ELECTRUMX_SERVERS).toContainEqual({ host: 'electrumx2.testls.space', port: 50014 })
+})
+
 // ---------------------------------------------------------------------------
 // extractNostrFromValue — the JSON parsing logic, covers both
 // name-value shapes.
@@ -241,9 +246,7 @@ test('queryProfile: resolves a bare .bit name via a mocked ElectrumX server', as
   const port = 51001
   const fake = startFakeElectrumX(port, name, valueJSON)
   try {
-    const got = await queryProfile('exampleone.bit', [
-      { host: 'mock-electrumx.example', port },
-    ])
+    const got = await queryProfile('exampleone.bit', [{ host: 'mock-electrumx.example', port }])
     expect(got).toEqual({ pubkey: pk })
   } finally {
     fake.stop()
@@ -262,9 +265,7 @@ test('queryProfile: resolves alice@example.bit via extended names map', async ()
   const port = 51002
   const fake = startFakeElectrumX(port, name, valueJSON)
   try {
-    const got = await queryProfile('alice@exampletwo.bit', [
-      { host: 'mock-electrumx.example', port },
-    ])
+    const got = await queryProfile('alice@exampletwo.bit', [{ host: 'mock-electrumx.example', port }])
     expect(got).toEqual({ pubkey: pk, relays: ['wss://alice.example'] })
   } finally {
     fake.stop()
@@ -378,9 +379,7 @@ test('queryProfile: resolves through ifa-0001 import chain (importer has no nost
     'd/lib': libValue,
   })
   try {
-    const got = await queryProfile('importer.bit', [
-      { host: 'mock-electrumx.example', port },
-    ])
+    const got = await queryProfile('importer.bit', [{ host: 'mock-electrumx.example', port }])
     expect(got).toEqual({ pubkey: pk })
   } finally {
     fake.stop()
@@ -398,9 +397,7 @@ test('queryProfile: importer nostr field wins over imported one', async () => {
     'd/lib': libValue,
   })
   try {
-    const got = await queryProfile('importer2.bit', [
-      { host: 'mock-electrumx.example', port },
-    ])
+    const got = await queryProfile('importer2.bit', [{ host: 'mock-electrumx.example', port }])
     expect(got).toEqual({ pubkey: pkLocal })
   } finally {
     fake.stop()
@@ -414,9 +411,7 @@ test('queryProfile: a record without `import` triggers zero extra lookups', asyn
   const port = 51007
   const fake = startFakeElectrumX(port, 'd/standalone', JSON.stringify({ nostr: pk }))
   try {
-    const got = await queryProfile('standalone.bit', [
-      { host: 'mock-electrumx.example', port },
-    ])
+    const got = await queryProfile('standalone.bit', [{ host: 'mock-electrumx.example', port }])
     expect(got).toEqual({ pubkey: pk })
   } finally {
     fake.stop()

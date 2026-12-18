@@ -5,6 +5,7 @@ import {
   verifyFingerprint,
   PINNED_SHA256_FINGERPRINTS,
   ALLOWED_HOSTNAMES,
+  CA_TRUSTED_HOSTNAMES,
   installPinnedWebSocket,
   install,
 } from './nip05namecoin-node.ts'
@@ -19,8 +20,17 @@ test('PINNED_SHA256_FINGERPRINTS is a non-empty frozen list of 64-char hex strin
 
 test('ALLOWED_HOSTNAMES seeds the default server list', () => {
   expect(ALLOWED_HOSTNAMES.has('electrumx.testls.space')).toBeTrue()
+  expect(ALLOWED_HOSTNAMES.has('electrumx2.testls.space')).toBeTrue()
   expect(ALLOWED_HOSTNAMES.has('nmc2.bitcoins.sk')).toBeTrue()
   expect(ALLOWED_HOSTNAMES.has('46.229.238.187')).toBeTrue()
+})
+
+test('public-CA hosts are allowed without pinning Let’s Encrypt certificates', () => {
+  expect(CA_TRUSTED_HOSTNAMES.has('electrumx.testls.space')).toBeTrue()
+  expect(CA_TRUSTED_HOSTNAMES.has('electrumx2.testls.space')).toBeTrue()
+  for (const host of CA_TRUSTED_HOSTNAMES) {
+    expect(ALLOWED_HOSTNAMES.has(host)).toBeTrue()
+  }
 })
 
 test('verifyFingerprint accepts pinned fingerprint via fingerprint256 field (colon form)', () => {
@@ -52,6 +62,14 @@ test('verifyFingerprint rejects unknown fingerprint', () => {
   expect(verifyFingerprint({ fingerprint256: unknown })).toBeFalse()
   expect(verifyFingerprint({})).toBeFalse()
   expect(verifyFingerprint({ fingerprint256: '' })).toBeFalse()
+})
+
+test('a self-signed operator pin only vouches for that operator', () => {
+  const pinned = PINNED_SHA256_FINGERPRINTS[0]
+  expect(verifyFingerprint({ fingerprint256: pinned }, 'nmc2.bitcoins.sk')).toBeTrue()
+  expect(verifyFingerprint({ fingerprint256: pinned }, '46.229.238.187')).toBeTrue()
+  expect(verifyFingerprint({ fingerprint256: pinned }, 'electrumx.testls.space')).toBeFalse()
+  expect(verifyFingerprint({ fingerprint256: pinned }, 'electrumx2.testls.space')).toBeFalse()
 })
 
 // ---------------------------------------------------------------------------

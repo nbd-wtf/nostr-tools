@@ -423,9 +423,9 @@ await resolve('testls.bit')
 // → { pubkey: '460c25e682fda7832b52d1f22d3d22b3176d972f60dcdc3212ed8c92ef85065c' }
 ```
 
-The default ElectrumX endpoints currently serve self-signed TLS certs, so browser use requires an operator with a CA-issued cert (or a proxy).
+The default list includes CA-validated `testls.space` endpoints that work in browsers, plus a self-signed `nmc2.bitcoins.sk` endpoint that requires a pinned transport.
 
-In Node the easier path is the companion `nip05namecoin-node` module, which ships the pinned certs inline and uses `ws` + `node:tls` to verify them by SHA-256 fingerprint:
+In Node the easier path is the companion `nip05namecoin-node` module. It uses normal public-CA validation where available and ships the self-signed operator's certificate for per-host SHA-256 fingerprint verification:
 
 ```js
 import { queryProfile, install } from '@nostr/tools/nip05namecoin-node'
@@ -442,7 +442,7 @@ The `ws` package is an optional peer dependency — install it only if you plan 
 npm install ws
 ```
 
-The Node module refuses to connect to hostnames outside its pinned set; see its docstring for how to register a private ElectrumX server.
+The Node module refuses to connect to hostnames without an explicit public-CA or per-host pin policy; see its docstring for how to register a private ElectrumX server.
 
 Both modules transparently follow [ifa-0001](https://github.com/namecoin/proposals/blob/master/ifa-0001.md) `import` chains: if a `.bit` record's value JSON has an `"import"` item (string shorthand or canonical array-of-arrays, with optional subdomain selector), the resolver fetches the referenced names through the same server pool, recursively up to 4 levels deep, then merges the imported items with the importing object's items taking precedence. Cycles are broken automatically; failed imports contribute nothing without aborting the lookup. Records without an `"import"` key short-circuit — no extra I/O.
 

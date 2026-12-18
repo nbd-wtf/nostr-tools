@@ -1,13 +1,12 @@
 /**
  * Node-only companion to `nostr-tools/nip05namecoin`.
  *
- * The core module is isomorphic (browser + Node) and zero-dep, but in
- * browsers it can't currently reach the two public Namecoin
- * ElectrumX operators: both serve self-signed TLS certificates, which
- * no browser TLS stack will accept. This module is the practical
- * Node experience: it uses the optional `ws` peer dependency plus
- * `node:tls` to open a WebSocket-over-TLS connection that trusts the
- * pinned ElectrumX certificates, and nothing else.
+ * The core module is isomorphic (browser + Node) and zero-dep, but
+ * some public Namecoin ElectrumX operators still serve self-signed
+ * TLS certificates. This module is the practical Node experience: it
+ * uses the optional `ws` peer dependency plus `node:tls` to apply
+ * normal public-CA validation where available and per-host certificate
+ * pins for the self-signed operator.
  *
  * Typical usage — import `queryProfile` / `isValid` from this module
  * (not the core) so they pick up the pinned-cert transport:
@@ -24,13 +23,11 @@
  *
  * # Pinning policy
  *
- * Trust is established by SHA-256 fingerprint pinning of the peer
- * certificate, matching the Kotlin reference in Amethyst and the
- * Swift port in Nostur. Hostname verification is disabled because
- * one of the three shipped endpoints is an IP literal
- * (`46.229.238.187`) for which no public cert would ever validate;
- * the fingerprint check is stronger than hostname verification
- * anyway, and is the real gate.
+ * Public-CA endpoints use Node's normal trust store and hostname
+ * validation. Self-signed endpoints use SHA-256 fingerprint pinning,
+ * scoped to each hostname, matching current Amethyst. Hostname
+ * verification is replaced by the fingerprint check only on those
+ * pinned endpoints because one is an IP literal without a public SAN.
  *
  * # Rotating pinned certificates
  *
@@ -58,10 +55,7 @@ import type { ProfilePointer } from './nip19.ts'
  * Note: `install()` or `installPinnedWebSocket()` must be called
  * before the first invocation. They are idempotent and cheap.
  */
-export function queryProfile(
-  identifier: string,
-  servers?: ElectrumXServer[],
-): Promise<ProfilePointer | null> {
+export function queryProfile(identifier: string, servers?: ElectrumXServer[]): Promise<ProfilePointer | null> {
   return coreQueryProfile(identifier, servers)
 }
 
@@ -85,15 +79,13 @@ export {
 
 /**
  * SHA-256 fingerprints (hex, lowercase, no separators) of the
- * certificates served by the three endpoints in
- * {@link DEFAULT_ELECTRUMX_SERVERS}. Anything presented by the server
- * that isn't in this list is rejected.
+ * certificates served by the self-signed endpoints in
+ * {@link DEFAULT_ELECTRUMX_SERVERS}. A pinned endpoint must present
+ * the fingerprint assigned to that hostname.
  *
  * To refresh, see the module-level docblock.
  */
 export const PINNED_SHA256_FINGERPRINTS: readonly string[] = Object.freeze([
-  // electrumx.testls.space:50002/50004 — expires 2027-05-04
-  '5365d5bb2619f5401cd88efcaffba5b2a0ea7a992df70f057e9bcd5036c7799c',
   // nmc2.bitcoins.sk:57002/57004 and 46.229.238.187:57002/57004 — expires 2030-10-22
   '8241aeaf153ed52af84087da27c4327a409e60d555267483b80ccfcb94574aae',
 ])
@@ -105,30 +97,6 @@ export const PINNED_SHA256_FINGERPRINTS: readonly string[] = Object.freeze([
  * {@link verifyFingerprint} is the authoritative gate.
  */
 export const PINNED_CERTIFICATES_PEM: readonly string[] = Object.freeze([
-  // electrumx.testls.space:50002/50004 — expires 2027-05-04
-  `-----BEGIN CERTIFICATE-----
-MIIDwzCCAqsCFGGKT5mjh7oN98aNyjOCiqafL8VyMA0GCSqGSIb3DQEBCwUAMIGd
-MQswCQYDVQQGEwJVUzEQMA4GA1UECAwHQ2hpY2FnbzEQMA4GA1UEBwwHQ2hpY2Fn
-bzESMBAGA1UECgwJSW50ZXJuZXRzMQ8wDQYDVQQLDAZJbnRlcncxHjAcBgNVBAMM
-FWVsZWN0cnVtLnRlc3Rscy5zcGFjZTElMCMGCSqGSIb3DQEJARYWbWpfZ2lsbF84
-OUBob3RtYWlsLmNvbTAeFw0yMjA1MDUwNjIzNDFaFw0yNzA1MDQwNjIzNDFaMIGd
-MQswCQYDVQQGEwJVUzEQMA4GA1UECAwHQ2hpY2FnbzEQMA4GA1UEBwwHQ2hpY2Fn
-bzESMBAGA1UECgwJSW50ZXJuZXRzMQ8wDQYDVQQLDAZJbnRlcncxHjAcBgNVBAMM
-FWVsZWN0cnVtLnRlc3Rscy5zcGFjZTElMCMGCSqGSIb3DQEJARYWbWpfZ2lsbF84
-OUBob3RtYWlsLmNvbTCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBAO4H
-+PKCdiiz3jNOA77aAmS2YaU7eOQ8ZGliEVr/PlLcgF5gmthb2DI6iK4KhC1ad34G
-1n9IhkXPhkVJ94i8wB3uoTBlA7mI5h59m01yhzSkJAoYoU/i6DM9ipbakqWFCTEp
-P+yE216NTU5MbYwThZdRSAIIABe9RyIliMSidyrwHvKBLfnJPFScghW6rhBWN7PG
-PA8k0MFGzf+HXbpnV/jAvz08ZC34qiBIjkJrTgh49JweyoZKdppyJcH4UbkslJ2t
-YUJR3oURBvrPj+D7TwLVRbX36ul7r4+dP3IjgmljsSAHDK4N/PfWrCBdlj9Pc1Cp
-yX+ZDh8X2NrL4ukHoVMCAwEAATANBgkqhkiG9w0BAQsFAAOCAQEAeVj6VZNmY/Vb
-nhzrC7xBSHqVWQ1wkLOClLsdvgKP8cFFJuUoCMQU5bPMi7nWnkfvvsIKH4Eibk5K
-fqiA9jVsY0FHvQ8gP3KMk1LVuUf/sTcRe5itp3guBOSk/zXZUD5tUz/oRk3k+rdc
-MsInqhomjNy/dqYmD6Wm4DNPjZh6fWy+AVQKVNOI2t4koaVdpoi8Uv8h4gFGPbdI
-sVmtoGiIGkKNIWum+6mnF6PfynNrLk+ztH4TrdacVNeoJUPYEAxOuesWXFy3H4r+
-HKBqA4xAzyjgKLPqoWnjSu7gxj1GIjBhnDxkM6wUOnDq8A0EqxR+A17OcXW9sZ2O
-2ZIVwmtnyA==
------END CERTIFICATE-----`,
   // nmc2.bitcoins.sk:57002/57004 and 46.229.238.187:57002/57004 — expires 2030-10-22
   `-----BEGIN CERTIFICATE-----
 MIID+TCCAuGgAwIBAgIUdmJGukmfPvqmAYpTfuGcjRoYHJ8wDQYJKoZIhvcNAQEL
@@ -156,20 +124,33 @@ bK2N2smrHUOQnFijuiFw3WOrjERi0eMhjVNfVu9W9ZYa/Wd6SdIzV55LbG+NpmSf
 -----END CERTIFICATE-----`,
 ])
 
+/** PEM certificates accepted for each self-signed hostname. */
+export const PINNED_CERTIFICATES_BY_HOST: Record<string, readonly string[]> = {
+  'nmc2.bitcoins.sk': [PINNED_CERTIFICATES_PEM[0]],
+  '46.229.238.187': [PINNED_CERTIFICATES_PEM[0]],
+}
+
+/** SHA-256 fingerprints accepted for each self-signed hostname. */
+export const PINNED_FINGERPRINTS_BY_HOST: Record<string, readonly string[]> = {
+  'nmc2.bitcoins.sk': [PINNED_SHA256_FINGERPRINTS[0]],
+  '46.229.238.187': [PINNED_SHA256_FINGERPRINTS[0]],
+}
+
 /**
- * List of hostnames (exact match, case-insensitive) whose certificate
- * fingerprint will be checked against {@link PINNED_SHA256_FINGERPRINTS}.
- * Connections to anywhere else are rejected at install time by the
- * wrapper class. This prevents accidental use of the pinned-cert
- * WebSocket to reach unrelated services.
+ * List of hostnames (exact match, case-insensitive) that this transport
+ * may contact. Each must use either public-CA validation or a host-scoped
+ * pin. This prevents accidental connections to unrelated services.
  *
- * Mutable on purpose so advanced callers can plug in a private
- * ElectrumX server — append to this list and to
- * {@link PINNED_SHA256_FINGERPRINTS} together.
+ * Mutable on purpose so advanced callers can plug in a private server.
+ * Add its hostname here and either add it to {@link CA_TRUSTED_HOSTNAMES}
+ * or configure both host-scoped pin maps above.
  */
 export const ALLOWED_HOSTNAMES: Set<string> = new Set(
   DEFAULT_ELECTRUMX_SERVERS.map((s: ElectrumXServer) => s.host.toLowerCase()),
 )
+
+/** Hosts that use ordinary public-CA and hostname validation. */
+export const CA_TRUSTED_HOSTNAMES: Set<string> = new Set(['electrumx.testls.space', 'electrumx2.testls.space'])
 
 class BrowserEnvironmentError extends Error {
   constructor() {
@@ -203,44 +184,37 @@ function isNodeLike(): boolean {
  * Build the WebSocket wrapper class around the loaded `ws` module.
  *
  * Trust policy:
- *  - The pinned PEMs are added to the TLS trust store for this
- *    handshake (so the self-signed chain validates).
- *  - `rejectUnauthorized: true` is the default and kept on, so chain
- *    validation runs normally.
- *  - `checkServerIdentity` is overridden to (a) skip hostname
- *    matching (one of the pinned endpoints is an IP literal) and
- *    (b) assert that the peer's SHA-256 fingerprint is one of
- *    {@link PINNED_SHA256_FINGERPRINTS}. This is the real gate.
+ *  - CA-trusted hosts use Node's standard CA and hostname checks.
+ *  - Pinned hosts trust only their own PEM bundle and SHA-256 pin.
+ *  - `rejectUnauthorized: true` stays enabled for both paths.
  */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function buildPinnedWebSocketClass(WS: any) {
-  const PEM_BUNDLE = PINNED_CERTIFICATES_PEM.join('\n')
   return class PinnedWebSocket extends WS {
     constructor(url: string | URL, protocols?: string | string[]) {
       const parsed = typeof url === 'string' ? new URL(url) : url
       const host = parsed.hostname.toLowerCase()
       if (!ALLOWED_HOSTNAMES.has(host)) {
         throw new Error(
-          `nip05namecoin-node: refusing to connect to non-pinned host ${host}. Add it to ALLOWED_HOSTNAMES and PINNED_SHA256_FINGERPRINTS to allow it.`,
+          `nip05namecoin-node: refusing to connect to non-allowed host ${host}. Configure public-CA trust or a host-scoped pin first.`,
         )
       }
-      super(parsed.toString(), protocols, {
-        ca: PEM_BUNDLE,
-        // Force chain validation against the pinned CA bundle.
-        rejectUnauthorized: true,
-        // Skip hostname validation (one of the pinned endpoints is an
-        // IP literal and none of the certs carry IP SANs). Instead we
-        // verify the peer's SHA-256 fingerprint is in the pinned set,
-        // which is a stronger gate than hostname matching.
-        checkServerIdentity: (
-          _servername: string,
-          cert: { raw?: Uint8Array; fingerprint256?: string },
-        ) => {
-          return verifyFingerprint(cert)
+      const caTrusted = CA_TRUSTED_HOSTNAMES.has(host)
+      const pinnedPems = PINNED_CERTIFICATES_BY_HOST[host]
+      const pinnedFingerprints = PINNED_FINGERPRINTS_BY_HOST[host]
+      if (!caTrusted && (!pinnedPems?.length || !pinnedFingerprints?.length)) {
+        throw new Error(`nip05namecoin-node: no trust policy configured for ${host}`)
+      }
+      const opts: Record<string, unknown> = { rejectUnauthorized: true }
+      if (!caTrusted) {
+        opts.ca = pinnedPems
+        opts.checkServerIdentity = (_servername: string, cert: { raw?: Uint8Array; fingerprint256?: string }) => {
+          return verifyFingerprint(cert, host)
             ? undefined
-            : new Error('nip05namecoin-node: pinned fingerprint mismatch')
-        },
-      })
+            : new Error(`nip05namecoin-node: pinned fingerprint mismatch for ${host}`)
+        }
+      }
+      super(parsed.toString(), protocols, opts)
     }
   }
 }
@@ -315,10 +289,11 @@ function getCreateRequire(): any {
  * or `raw`), returns `true` iff its SHA-256 fingerprint is one of
  * the pinned values.
  */
-export function verifyFingerprint(cert: { raw?: Uint8Array; fingerprint256?: string }): boolean {
+export function verifyFingerprint(cert: { raw?: Uint8Array; fingerprint256?: string }, hostname?: string): boolean {
   const fp = normalizeFingerprint(cert)
   if (!fp) return false
-  return PINNED_SHA256_FINGERPRINTS.includes(fp)
+  const accepted = hostname ? PINNED_FINGERPRINTS_BY_HOST[hostname.toLowerCase()] : PINNED_SHA256_FINGERPRINTS
+  return accepted?.includes(fp) ?? false
 }
 
 function normalizeFingerprint(cert: { raw?: Uint8Array; fingerprint256?: string }): string | null {
