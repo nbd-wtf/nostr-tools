@@ -301,3 +301,27 @@ test('queryBunkerProfile reads relays from nostr.json', async () => {
   // a name that is not in the file has no bunker
   expect(await queryBunkerProfile('bob@signer.example')).toBeNull()
 })
+
+test('switchRelays ignores the order of the relays', async () => {
+  const bunker = mockBunker()
+  const relays = ['wss://b.example.com', 'wss://a.example.com']
+  const signer = BunkerSigner.fromBunker(
+    clientSecretKey,
+    { relays, pubkey: bunker.bunkerPubkey, secret: 'sec' },
+    { pool: bunker.pool },
+  )
+
+  for (const answer of [relays, [...relays].reverse()]) {
+    bunker.setResponse(() => ({ result: JSON.stringify(answer) }))
+    expect(await signer.switchRelays()).toEqual(false)
+  }
+  expect(bunker.opened).toEqual(1)
+  expect(signer.bp.relays).toEqual(['wss://b.example.com', 'wss://a.example.com'])
+
+  bunker.setResponse(() => ({ result: JSON.stringify(['wss://c.example.com']) }))
+  expect(await signer.switchRelays()).toEqual(true)
+  expect(bunker.opened).toEqual(2)
+  expect(signer.bp.relays).toEqual(['wss://c.example.com'])
+
+  await signer.close()
+})
