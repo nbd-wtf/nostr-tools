@@ -90,6 +90,18 @@ test('encode and decode nevent', () => {
   expect(pointer.kind).toEqual(30023)
 })
 
+test('encode nevent with TLVs in ascending order of type', () => {
+  let nevent = neventEncode({
+    id: '47a103e826382c92930c4e4d70f72f1ec7fb667722cd0ffb02aac6d0e46fdadd',
+    relays: ['wss://nos.lol'],
+    author: '3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d',
+    kind: 1,
+  })
+  expect(nevent).toEqual(
+    'nevent1qqsy0ggraqnrstyjjvxyunts7uh3a3lmvemj9ng0lvp243ksu3ha4hgpp4mhxue69uhkummn9ekx7mqzyqalp33lewf5vdq847t6te0wvnags0gs0mu72kz8938tn24wlfze6qcyqqqqqqgkt35c8',
+  )
+})
+
 test('encode and decode nevent with kind 0', () => {
   let pk = getPublicKey(generateSecretKey())
   let relays = ['wss://relay.nostr.example.mydomain.example.com', 'wss://nostr.banana.com']
