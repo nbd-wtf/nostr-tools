@@ -385,7 +385,7 @@ export class BunkerSigner implements Signer {
       const switchResp = await this.sendRequest('switch_relays', [])
       let relays = JSON.parse(switchResp) as string[] | null
       if (!relays) return false
-      if (JSON.stringify(relays.sort()) === JSON.stringify(this.bp.relays)) return false
+      if (JSON.stringify([...relays].sort()) === JSON.stringify([...this.bp.relays].sort())) return false
 
       this.bp.relays = relays
       let previousCloser = this.subCloser!
