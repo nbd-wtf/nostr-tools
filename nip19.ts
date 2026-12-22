@@ -255,18 +255,16 @@ export function naddrEncode(addr: AddressPointer): NAddr {
 function encodeTLV(tlv: TLV): Uint8Array {
   let entries: Uint8Array[] = []
 
-  Object.entries(tlv)
-    .reverse()
-    .forEach(([t, vs]) => {
-      vs.forEach(v => {
-        if (v.length > 255) throw new Error(`TLV ${t} value is too long (${v.length} bytes, max 255)`)
-        let entry = new Uint8Array(v.length + 2)
-        entry.set([parseInt(t)], 0)
-        entry.set([v.length], 1)
-        entry.set(v, 2)
-        entries.push(entry)
-      })
+  Object.entries(tlv).forEach(([t, vs]) => {
+    vs.forEach(v => {
+      if (v.length > 255) throw new Error(`TLV ${t} value is too long (${v.length} bytes, max 255)`)
+      let entry = new Uint8Array(v.length + 2)
+      entry.set([parseInt(t)], 0)
+      entry.set([v.length], 1)
+      entry.set(v, 2)
+      entries.push(entry)
     })
+  })
 
   return concatBytes(...entries)
 }
