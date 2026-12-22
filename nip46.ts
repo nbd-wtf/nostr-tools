@@ -456,11 +456,19 @@ export class BunkerSigner implements Signer {
 
   /**
    * Calls the "connect" method on the bunker.
+   *
+   * @param clientMetadata Optional metadata describing this client.
+   * @param perms Optional permissions to request, in the same `method:arg` form
+   * accepted by `createNostrConnectURI()`.
    */
-  async connect(clientMetadata?: ClientMetadata): Promise<void> {
+  async connect(clientMetadata?: ClientMetadata, perms?: string[]): Promise<void> {
     const params = [this.bp.pubkey, this.bp.secret || '']
+    const requestedPerms = perms?.join(',')
+    if (requestedPerms) {
+      params.push(requestedPerms)
+    }
     if (clientMetadata) {
-      params.push('')
+      if (!requestedPerms) params.push('')
       params.push(JSON.stringify(clientMetadata))
     }
     await this.sendRequest('connect', params)

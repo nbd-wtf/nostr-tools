@@ -302,6 +302,60 @@ test('queryBunkerProfile reads relays from nostr.json', async () => {
   expect(await queryBunkerProfile('bob@signer.example')).toBeNull()
 })
 
+test('connect() sends requested permissions and client metadata in NIP-46 order', async () => {
+  const bunker = mockBunker()
+  const signer = bunker.signer()
+  const requests: Request[] = []
+  bunker.setResponse(req => {
+    requests.push(req)
+    return { result: 'ack' }
+  })
+  const clientMetadata = { name: 'Test Client', url: 'https://client.example' }
+
+  await signer.connect(clientMetadata, ['sign_event:1', 'nip44_encrypt'])
+
+  expect(requests).toHaveLength(1)
+  expect(requests[0].method).toEqual('connect')
+  expect(requests[0].params).toEqual([
+    bunker.bunkerPubkey,
+    'sec',
+    'sign_event:1,nip44_encrypt',
+    JSON.stringify(clientMetadata),
+  ])
+  await signer.close()
+})
+
+test('connect() sends permissions without client metadata', async () => {
+  const bunker = mockBunker()
+  const signer = bunker.signer()
+  const requests: Request[] = []
+  bunker.setResponse(req => {
+    requests.push(req)
+    return { result: 'ack' }
+  })
+
+  await signer.connect(undefined, ['sign_event:1'])
+
+  expect(requests[0].params).toEqual([bunker.bunkerPubkey, 'sec', 'sign_event:1'])
+  await signer.close()
+})
+
+test('connect() keeps sending client metadata when no permissions are requested', async () => {
+  const bunker = mockBunker()
+  const signer = bunker.signer()
+  const requests: Request[] = []
+  bunker.setResponse(req => {
+    requests.push(req)
+    return { result: 'ack' }
+  })
+  const clientMetadata = { name: 'Test Client' }
+
+  await signer.connect(clientMetadata)
+
+  expect(requests[0].params).toEqual([bunker.bunkerPubkey, 'sec', '', JSON.stringify(clientMetadata)])
+  await signer.close()
+})
+
 test('switchRelays ignores the order of the relays', async () => {
   const bunker = mockBunker()
   const relays = ['wss://b.example.com', 'wss://a.example.com']
