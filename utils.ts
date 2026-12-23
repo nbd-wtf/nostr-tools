@@ -9,6 +9,7 @@ export function normalizeURL(url: string): string {
   try {
     if (url.indexOf('://') === -1) url = 'wss://' + url
     let p = new URL(url)
+    new URL(p.href) // throws if the host does not parse again, before a part is set
     if (p.protocol === 'http:') p.protocol = 'ws:'
     else if (p.protocol === 'https:') p.protocol = 'wss:'
     p.pathname = p.pathname.replace(/\/+/g, '/')
