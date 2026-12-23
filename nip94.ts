@@ -103,6 +103,7 @@ export function generateEventTemplate(fileMetadata: FileMetadataObject): EventTe
 
   if (fileMetadata.size) eventTemplate.tags.push(['size', fileMetadata.size])
   if (fileMetadata.dim) eventTemplate.tags.push(['dim', fileMetadata.dim])
+  if (fileMetadata.magnet) eventTemplate.tags.push(['magnet', fileMetadata.magnet])
   if (fileMetadata.i) eventTemplate.tags.push(['i', fileMetadata.i])
   if (fileMetadata.blurhash) eventTemplate.tags.push(['blurhash', fileMetadata.blurhash])
   if (fileMetadata.thumb) eventTemplate.tags.push(['thumb', fileMetadata.thumb])
