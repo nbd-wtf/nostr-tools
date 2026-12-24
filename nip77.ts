@@ -3,7 +3,23 @@ import { Filter } from './filter.ts'
 import { AbstractRelay, Subscription } from './relay.ts'
 import { sha256 } from '@noble/hashes/sha2.js'
 
-// Negentropy implementation by Doug Hoyte
+// Negentropy implementation by Doug Hoyte, ported from https://github.com/hoytech/negentropy
+//
+// Copyright © 2023 Doug Hoyte
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
+// documentation files (the "Software"), to deal in the Software without restriction, including without limitation
+// the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+// permit persons to whom the Software is furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all copies or substantial portions of
+// the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO
+// THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+// TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
 const PROTOCOL_VERSION = 0x61 // Version 1
 const ID_SIZE = 32
 const FINGERPRINT_SIZE = 16
@@ -296,6 +312,22 @@ export class Negentropy {
   }
 
   reconcile(queryMsg: string, onhave?: (id: string) => void, onneed?: (id: string) => void): string | null {
+    const reply = this.reconcileMessage(queryMsg, true, onhave, onneed)
+    // A version byte alone means the initiator has no more work.
+    return reply.length === 2 ? null : reply
+  }
+
+  /** Answer a peer as the responder, even when only the version byte remains. */
+  respond(queryMsg: string): string {
+    return this.reconcileMessage(queryMsg, false)
+  }
+
+  private reconcileMessage(
+    queryMsg: string,
+    isInitiator: boolean,
+    onhave?: (id: string) => void,
+    onneed?: (id: string) => void,
+  ): string {
     const query = new WrappedBuffer(hexToBytes(queryMsg))
 
     this.lastTimestampIn = this.lastTimestampOut = 0 // reset for each message
@@ -306,13 +338,18 @@ export class Negentropy {
     let protocolVersion = getByte(query)
     if (protocolVersion < 0x60 || protocolVersion > 0x6f) throw Error('invalid negentropy protocol version byte')
     if (protocolVersion !== PROTOCOL_VERSION) {
-      throw Error('unsupported negentropy protocol version requested: ' + (protocolVersion - 0x60))
+      if (isInitiator) {
+        throw Error('unsupported negentropy protocol version requested: ' + (protocolVersion - 0x60))
+      }
+      // as the responder, answer with only our version byte so the initiator can see which one we support
+      return bytesToHex(fullOutput.unwrap())
     }
 
     let storageSize = this.storage.size()
     let prevBound = this._bound(0)
     let prevIndex = 0
     let skip = false
+    let emittedIndex = 0 // items below the last bound written to fullOutput end here
 
     while (query.length !== 0) {
       let o = new WrappedBuffer()
@@ -346,47 +383,74 @@ export class Negentropy {
       } else if (mode === Mode.IdList) {
         let numIds = decodeVarInt(query)
 
-        let theirElems: { [key: string]: Uint8Array } = {} // stringified Uint8Array -> original Uint8Array (or hex)
-        for (let i = 0; i < numIds; i++) {
-          let e = getBytes(query, ID_SIZE)
-          theirElems[bytesToHex(e)] = e
-        }
-
-        skip = true
-        this.storage.iterate(lower, upper, item => {
-          let k = item.id
-          const id = bytesToHex(k)
-
-          if (!theirElems[id]) {
-            // ID exists on our side, but not their side
-            onhave?.(id)
-          } else {
-            // ID exists on both sides
-            delete theirElems[bytesToHex(k)]
+        if (isInitiator) {
+          const theirElems = new Set<string>()
+          for (let i = 0; i < numIds; i++) {
+            theirElems.add(bytesToHex(getBytes(query, ID_SIZE)))
           }
+          skip = true
+          this.storage.iterate(lower, upper, item => {
+            const id = bytesToHex(item.id)
 
-          return true
-        })
+            if (!theirElems.delete(id)) {
+              // ID exists on our side, but not their side
+              onhave?.(id)
+            }
 
-        if (onneed) {
-          for (let v of Object.values(theirElems)) {
-            // ID exists on their side, but not our side
-            onneed(bytesToHex(v))
+            return true
+          })
+
+          if (onneed) {
+            for (const id of theirElems) {
+              // ID exists on their side, but not our side
+              onneed(id)
+            }
           }
+        } else {
+          getBytes(query, numIds * ID_SIZE)
+          // as the responder, send back all our IDs in this range so the initiator can compute the difference
+          doSkip()
+
+          let responseIds = new WrappedBuffer()
+          let numResponseIds = 0
+          let endBound = currBound
+
+          this.storage.iterate(lower, upper, (item, index) => {
+            if (this.exceededFrameSizeLimit(fullOutput.length + responseIds.length)) {
+              endBound = item
+              upper = index // shrink upper so that the remaining range gets the correct fingerprint
+              return false
+            }
+
+            responseIds.extend(item.id)
+            numResponseIds++
+            return true
+          })
+
+          o.extend(this.encodeBound(endBound))
+          o.extend(encodeVarInt(Mode.IdList))
+          o.extend(encodeVarInt(numResponseIds))
+          o.extend(responseIds)
+
+          fullOutput.extend(o)
+          o = new WrappedBuffer()
+          emittedIndex = upper
         }
       } else {
         throw Error('unexpected mode')
       }
 
       if (this.exceededFrameSizeLimit(fullOutput.length + o.length)) {
-        // frameSizeLimit exceeded: stop range processing and return a fingerprint for the remaining range
-        let remainingFingerprint = this.storage.fingerprint(upper, storageSize)
+        // frameSizeLimit exceeded: stop range processing and return a fingerprint for the remaining range.
+        // the receiver reads that range as starting at the last bound written, so fingerprint from there.
+        let remainingFingerprint = this.storage.fingerprint(emittedIndex, storageSize)
 
         fullOutput.extend(this.encodeBound(this._bound(Number.MAX_VALUE)))
         fullOutput.extend(encodeVarInt(Mode.Fingerprint))
         fullOutput.extend(remainingFingerprint)
         break
       } else {
+        if (o.length) emittedIndex = upper
         fullOutput.extend(o)
       }
 
@@ -394,7 +458,7 @@ export class Negentropy {
       prevBound = currBound
     }
 
-    return fullOutput.length === 1 ? null : bytesToHex(fullOutput.unwrap())
+    return bytesToHex(fullOutput.unwrap())
   }
 
   splitRange(lower: number, upper: number, upperBound: { timestamp: number; id: Uint8Array }, o: WrappedBuffer) {
