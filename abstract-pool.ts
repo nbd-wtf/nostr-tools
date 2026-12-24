@@ -49,6 +49,8 @@ export class AbstractSimplePool {
   public enablePing: boolean | undefined
   public enableReconnect: boolean
   public idleTimeout: number = 20000
+  public pingFrequency?: number
+  public pingTimeout?: number
   public automaticallyAuth?: (relayURL: string) => null | ((event: EventTemplate) => Promise<VerifiedEvent>)
   public onRelayConnectionFailure?: (url: string) => void
   public onRelayConnectionSuccess?: (url: string) => void
@@ -63,6 +65,8 @@ export class AbstractSimplePool {
     this.enablePing = opts.enablePing
     this.enableReconnect = opts.enableReconnect || false
     if (opts.idleTimeout) this.idleTimeout = opts.idleTimeout
+    this.pingFrequency = opts.pingFrequency
+    this.pingTimeout = opts.pingTimeout
     this.automaticallyAuth = opts.automaticallyAuth
     this.onRelayConnectionFailure = opts.onRelayConnectionFailure
     this.onRelayConnectionSuccess = opts.onRelayConnectionSuccess
@@ -87,6 +91,8 @@ export class AbstractSimplePool {
         enablePing: this.enablePing,
         enableReconnect: this.enableReconnect,
         idleTimeout: this.idleTimeout,
+        pingFrequency: this.pingFrequency,
+        pingTimeout: this.pingTimeout,
       })
       relay.onclose = () => {
         this.relays.delete(url)
