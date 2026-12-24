@@ -1,7 +1,7 @@
 {
   "type": "module",
   "name": "nostr-tools",
-  "version": "2.26.1",
+  "version": "2.27.0",
   "description": "Tools for making a Nostr client.",
   "repository": {
     "type": "git",

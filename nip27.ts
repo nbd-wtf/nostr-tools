@@ -66,9 +66,16 @@ const MAX_HASHTAG_LENGTH = 42
 function urlEnd(content: string, from: number): number {
   const ws = content.slice(from).search(/\s/)
   const end = ws === -1 ? content.length : from + ws
-  const trailing = content.slice(from, end).match(/[.,]*[^\w\/]?[.,]*$/)!
-  const urlEnd = end - trailing[0].length
-  const paren = trailing[0].indexOf(')')
+
+  // walk back from the end instead of using a regex, which would take cubic time on long runs of dots or commas
+  let urlEnd = end
+  while (urlEnd > from && (content[urlEnd - 1] === '.' || content[urlEnd - 1] === ',')) urlEnd--
+  if (urlEnd > from && /[^\w\/]/.test(content[urlEnd - 1])) {
+    urlEnd--
+    while (urlEnd > from && (content[urlEnd - 1] === '.' || content[urlEnd - 1] === ',')) urlEnd--
+  }
+
+  const paren = content.slice(urlEnd, end).indexOf(')')
   if (paren !== -1) {
     const url = content.slice(from, urlEnd)
     if (url.split('(').length > url.split(')').length) return urlEnd + paren + 1
