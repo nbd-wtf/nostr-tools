@@ -253,7 +253,8 @@ export class AbstractRelay {
         // only give up on the initial connect. a failed reconnect
         // attempt must fall through so the next backoff slot fires;
         // otherwise one failed retry tears down every subscription.
-        if (this.reconnectAttempts === 0) {
+        // so must an error on an open connection, where onopen has reset the counter.
+        if (this.reconnectAttempts === 0 && !this._connected) {
           this.skipReconnection = true
         }
         this.ws?.close?.()

@@ -388,6 +388,40 @@ test('reconnect survives a failed reconnect attempt and recovers when the relay 
   relay.close()
 })
 
+test('reconnect when an open connection fails with an error', async () => {
+  const mockRelay = new MockRelay()
+  const relay = new Relay(mockRelay.url, { enableReconnect: true })
+  relay.resubscribeBackoff = [50, 100] // short backoff for testing
+
+  let closes = 0
+  relay.onclose = () => {
+    closes++
+  }
+
+  await relay.connect()
+  relay.subscribe([{ kinds: [1] }], { onevent: () => {} })
+
+  // a lost connection fires "error" on the open socket
+  ;(mockRelay as any)._server.simulate('error')
+  expect(relay.connected).toBeFalse()
+
+  // wait for reconnect
+  await new Promise<void>((resolve, reject) => {
+    const deadline = setTimeout(() => reject(new Error('relay never reconnected')), 2000)
+    const interval = setInterval(() => {
+      if (relay.connected) {
+        clearTimeout(deadline)
+        clearInterval(interval)
+        resolve()
+      }
+    }, 10)
+  })
+  expect(relay.openSubs.size).toBe(1)
+  expect(closes).toBe(0)
+
+  relay.close()
+})
+
 test('oninvalidevent is called for malformed events', async done => {
   const mockRelay = new MockRelay()
   const relay = new Relay(mockRelay.url)
