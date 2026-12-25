@@ -50,6 +50,20 @@ describe('generateEventTemplate', () => {
 
     expect(eventTemplate).toEqual(expectedEventTemplate)
   })
+
+  it('includes the magnet URI even without a separate torrent infohash', () => {
+    const magnet = 'magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=image.jpg'
+    const template = generateEventTemplate({
+      content: 'An image',
+      url: 'https://example.com/image.jpg',
+      m: 'image/jpeg',
+      x: 'image',
+      ox: 'original',
+      magnet,
+    })
+
+    expect(template.tags).toContainEqual(['magnet', magnet])
+  })
 })
 
 describe('validateEvent', () => {
