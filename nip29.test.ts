@@ -1,4 +1,6 @@
-import { describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { createServer, type Server } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import type { Event } from './core.ts'
 import {
   Group,
@@ -35,7 +37,10 @@ import {
   validateGroupMetadataEvent,
   validateGroupPinnedEventsEvent,
   validateGroupRolesEvent,
+  subscribeRelayGroupsMetadataEvents,
 } from './nip29.ts'
+import { SimplePool, useWebSocketImplementation } from './pool.ts'
+import { MockRelay, MockWebSocketClient } from './test-helpers.ts'
 
 const group: Group = {
   relay: 'wss://relay.example.com',
@@ -303,5 +308,97 @@ describe('NIP-29 admins and members events', () => {
     const event = makeEvent(template)
     expect(validateGroupMembersEvent(event)).toBe(true)
     expect(parseGroupMembersEvent(event)).toEqual(members)
+  })
+})
+
+describe('subscribeRelayGroupsMetadataEvents', () => {
+  let http: Server
+  let relayURL: string
+  let relayPubkey: string
+  let pool: SimplePool
+
+  // the group events are signed by the key in the relay's NIP-11 document
+  beforeEach(async () => {
+    useWebSocketImplementation(MockWebSocketClient)
+    http = createServer((_, res) => res.end(JSON.stringify({ pubkey: relayPubkey })))
+    await new Promise<void>(resolve => http.listen(0, 'localhost', resolve))
+    relayURL = `ws://localhost:${(http.address() as AddressInfo).port}`
+    relayPubkey = new MockRelay(relayURL).authors[0]
+    pool = new SimplePool()
+  })
+
+  afterEach(() => {
+    pool.destroy()
+    http.close()
+  })
+
+  test('sends the request and delivers the events', async () => {
+    let close = () => {}
+    const event = await new Promise<Event>((resolve, reject) => {
+      close = subscribeRelayGroupsMetadataEvents({ pool, relayURL, onEvent: resolve, onError: reject })
+    })
+    close()
+
+    expect(event.kind).toEqual(39000)
+    expect(event.pubkey).toEqual(relayPubkey)
+  })
+
+  test('reports an error when the relay is unreachable', async () => {
+    await new Promise(resolve => http.close(resolve))
+
+    const err = await new Promise(resolve => {
+      subscribeRelayGroupsMetadataEvents({ pool, relayURL, onEvent: () => {}, onError: resolve })
+    })
+
+    expect(err).toBeInstanceOf(Error)
+  })
+
+  test('can be closed before it connects', async () => {
+    const calls: string[] = []
+    const close = subscribeRelayGroupsMetadataEvents({
+      pool,
+      relayURL,
+      onEvent: () => calls.push('event'),
+      onError: () => calls.push('error'),
+      onConnect: () => calls.push('connect'),
+    })
+    close()
+    await new Promise(resolve => setTimeout(resolve, 200))
+
+    expect(calls).toEqual([])
+  })
+  test('can be closed from onConnect', async () => {
+    const events: Event[] = []
+    await new Promise<void>((resolve, reject) => {
+      const close = subscribeRelayGroupsMetadataEvents({
+        pool,
+        relayURL,
+        onEvent: event => events.push(event),
+        onError: reject,
+        onConnect: () => {
+          close()
+          resolve()
+        },
+      })
+    })
+    await new Promise(resolve => setTimeout(resolve, 200))
+
+    expect(events).toEqual([])
+  })
+
+  test('does not report errors after it is closed', async () => {
+    await new Promise(resolve => http.close(resolve))
+
+    const errors: Error[] = []
+    const close = subscribeRelayGroupsMetadataEvents({
+      pool,
+      relayURL,
+      onEvent: () => {},
+      onError: err => errors.push(err),
+    })
+    close()
+    await new Promise(resolve => setTimeout(resolve, 200))
+
+    expect(errors).toEqual([])
   })
 })
