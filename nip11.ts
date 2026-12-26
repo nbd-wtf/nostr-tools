@@ -10,7 +10,7 @@ export function useFetchImplementation(fetchImplementation: any): void {
 
 export async function fetchRelayInformation(url: string): Promise<RelayInformation> {
   return (await (
-    await fetch(url.replace('ws://', 'http://').replace('wss://', 'https://'), {
+    await _fetch(url.replace('ws://', 'http://').replace('wss://', 'https://'), {
       headers: { Accept: 'application/nostr+json' },
     })
   ).json()) as RelayInformation
