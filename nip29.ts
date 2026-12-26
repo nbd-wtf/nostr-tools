@@ -1149,7 +1149,8 @@ export function subscribeRelayGroupsMetadataEvents({
   onEvent: (event: Event) => void
   onConnect?: () => void
 }): () => void {
-  let sub: Subscription
+  let sub: Subscription | undefined
+  let closed = false
 
   const normalizedRelayURL = normalizeURL(relayURL)
 
@@ -1157,9 +1158,13 @@ export function subscribeRelayGroupsMetadataEvents({
     .then(async info => {
       const abstractedRelay = await pool.ensureRelay(normalizedRelayURL)
 
-      onConnect?.()
+      // the caller may have closed it while we were still connecting
+      if (closed) return
 
-      sub = abstractedRelay.prepareSubscription(
+      onConnect?.()
+      if (closed) return
+
+      sub = abstractedRelay.subscribe(
         [
           {
             kinds: [39000],
@@ -1175,10 +1180,15 @@ export function subscribeRelayGroupsMetadataEvents({
       )
     })
     .catch(err => {
-      sub.close()
+      if (closed) return
+
+      sub?.close()
 
       onError(err)
     })
 
-  return () => sub.close()
+  return () => {
+    closed = true
+    sub?.close()
+  }
 }
