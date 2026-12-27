@@ -45,3 +45,18 @@ test('parse mentions', () => {
     },
   ])
 })
+
+test('parse mention of an address with colons in its identifier', () => {
+  let pubkey = 'c9d556c6d3978d112d30616d0d20aaa81410e3653911dd67787b5aaf9b36ade8'
+  let evt = buildEvent({
+    tags: [['a', `30023:${pubkey}:notes:2026:first`, 'wss://nostr.com']],
+    content: 'read #[0]',
+  })
+
+  expect(parseReferences(evt)).toEqual([
+    {
+      text: '#[0]',
+      address: { identifier: 'notes:2026:first', pubkey, kind: 30023, relays: ['wss://nostr.com'] },
+    },
+  ])
+})

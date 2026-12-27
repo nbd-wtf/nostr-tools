@@ -81,11 +81,11 @@ export function parseReferences(evt: Event): Reference[] {
         }
         case 'a': {
           try {
-            let [kind, pubkey, identifier] = tag[1].split(':')
+            let [kind, pubkey, ...identifier] = tag[1].split(':')
             references.push({
               text: ref[0],
               address: {
-                identifier,
+                identifier: identifier.join(':'),
                 pubkey,
                 kind: parseInt(kind, 10),
                 relays: tag[2] ? [tag[2]] : [],

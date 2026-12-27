@@ -57,7 +57,8 @@ export function computeOffset(filterFirstTagValue: string): number {
 
   if (!isHex32(hex)) {
     const parts = hex.split(':')
-    if (parts.length === 3 && isHex32(parts[1])) {
+    // the d tag of an address may contain colons
+    if (parts.length >= 3 && isHex32(parts[1])) {
       hex = parts[1]
     } else {
       hex = bytesToHex(sha256(utf8Encoder.encode(filterFirstTagValue)))
