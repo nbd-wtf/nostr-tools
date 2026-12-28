@@ -31,8 +31,8 @@ export function matchFilter(filter: Filter, event: Event): boolean {
     }
   }
 
-  if (filter.since && event.created_at < filter.since) return false
-  if (filter.until && event.created_at > filter.until) return false
+  if (filter.since !== undefined && event.created_at < filter.since) return false
+  if (filter.until !== undefined && event.created_at > filter.until) return false
 
   return true
 }
@@ -48,6 +48,7 @@ export function matchFilters(filters: Filter[], event: Event): boolean {
 
 export function mergeFilters(...filters: Filter[]): Filter {
   let result: Filter = {}
+  let searchConflict = false
   for (let i = 0; i < filters.length; i++) {
     let filter = filters[i]
     Object.entries(filter).forEach(([property, values]) => {
@@ -64,9 +65,22 @@ export function mergeFilters(...filters: Filter[]): Filter {
       }
     })
 
-    if (filter.limit && (!result.limit || filter.limit > result.limit)) result.limit = filter.limit
-    if (filter.until && (!result.until || filter.until > result.until)) result.until = filter.until
-    if (filter.since && (!result.since || filter.since < result.since)) result.since = filter.since
+    if (filter.limit !== undefined && (result.limit === undefined || filter.limit > result.limit))
+      result.limit = filter.limit
+    if (filter.until !== undefined && (result.until === undefined || filter.until > result.until))
+      result.until = filter.until
+    if (filter.since !== undefined && (result.since === undefined || filter.since < result.since))
+      result.since = filter.since
+    // a single filter can only carry one search string, so keep it only when
+    // every filter that sets one agrees on it; dropping a lone search term
+    // would silently widen the merged filter
+    if (filter.search !== undefined && !searchConflict) {
+      if (result.search === undefined) result.search = filter.search
+      else if (result.search !== filter.search) {
+        result.search = undefined
+        searchConflict = true
+      }
+    }
   }
 
   return result
