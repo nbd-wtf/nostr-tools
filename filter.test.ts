@@ -117,6 +117,11 @@ describe('Filter', () => {
       expect(result).toEqual(false)
     })
 
+    test('should treat until: 0 as a real bound', () => {
+      expect(matchFilter({ until: 0 }, buildEvent({ created_at: 100 }))).toEqual(false)
+      expect(matchFilter({ until: 0 }, buildEvent({ created_at: 0 }))).toEqual(true)
+    })
+
     test('should return true when the timestamp of event is equal to the filter until value', () => {
       const filter = { until: 100 }
 
@@ -198,6 +203,18 @@ describe('Filter', () => {
       expect(
         mergeFilters({ kinds: [1], since: 15, until: 30 }, { since: 10, kinds: [7], until: 15 }, { kinds: [9, 10] }),
       ).toEqual({ kinds: [1, 7, 9, 10], since: 10, until: 30 })
+
+      // a lone search term must survive the merge, otherwise the merged
+      // filter matches far more than either input filter
+      expect(mergeFilters({ kinds: [1], search: 'bitcoin' }, { kinds: [7] })).toEqual({
+        kinds: [1, 7],
+        search: 'bitcoin',
+      })
+      expect(mergeFilters({ search: 'bitcoin' }, { search: 'bitcoin' })).toEqual({ search: 'bitcoin' })
+
+      // zero is a real bound, not the absence of one
+      expect(mergeFilters({ until: 0 }, { kinds: [1] })).toEqual({ kinds: [1], until: 0 })
+      expect(mergeFilters({ since: 0 }, { kinds: [1] })).toEqual({ kinds: [1], since: 0 })
     })
   })
 
