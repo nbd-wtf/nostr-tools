@@ -186,6 +186,12 @@
       "require": "./lib/cjs/nip39.js",
       "types": "./lib/types/nip39.d.ts"
     },
+    "./nip40": {
+      "source": "./nip40.ts",
+      "import": "./lib/esm/nip40.js",
+      "require": "./lib/cjs/nip40.js",
+      "types": "./lib/types/nip40.d.ts"
+    },
     "./nip42": {
       "source": "./nip42.ts",
       "import": "./lib/esm/nip42.js",
@@ -210,6 +216,12 @@
       "require": "./lib/cjs/nip46.js",
       "types": "./lib/types/nip46.d.ts"
     },
+    "./nip47": {
+      "source": "./nip47.ts",
+      "import": "./lib/esm/nip47.js",
+      "require": "./lib/cjs/nip47.js",
+      "types": "./lib/types/nip47.d.ts"
+    },
     "./nip49": {
       "source": "./nip49.ts",
       "import": "./lib/esm/nip49.js",
@@ -221,6 +233,12 @@
       "import": "./lib/esm/nip54.js",
       "require": "./lib/cjs/nip54.js",
       "types": "./lib/types/nip54.d.ts"
+    },
+    "./nip55": {
+      "source": "./nip55.ts",
+      "import": "./lib/esm/nip55.js",
+      "require": "./lib/cjs/nip55.js",
+      "types": "./lib/types/nip55.d.ts"
     },
     "./nip57": {
       "source": "./nip57.ts",
@@ -245,6 +263,12 @@
       "import": "./lib/esm/nip75.js",
       "require": "./lib/cjs/nip75.js",
       "types": "./lib/types/nip75.d.ts"
+    },
+    "./nip77": {
+      "source": "./nip77.ts",
+      "import": "./lib/esm/nip77.js",
+      "require": "./lib/cjs/nip77.js",
+      "types": "./lib/types/nip77.d.ts"
     },
     "./nip94": {
       "source": "./nip94.ts",
