@@ -529,3 +529,82 @@ test("a reconnect moves only that relay's own filters", async () => {
   expect(steadySub.filters[0].since).toBe(0)
   expect(filter.since).toBe(0)
 })
+
+const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
+
+test('aborting closes every subscription given the signal, on every relay', async () => {
+  const urls = relayURLs.slice(0, 3)
+  const abort = new AbortController()
+  let ownHandlerCalled = false
+  abort.signal.onabort = () => (ownHandlerCalled = true)
+
+  const closes: { url: string; reason: string }[][] = []
+  for (const kind of [1, 2]) {
+    pool.subscribe(urls, { kinds: [kind] }, { onevent() {}, onclose: c => closes.push(c), abort: abort.signal })
+  }
+  await wait(50)
+  const relays = await Promise.all(urls.map(url => pool.ensureRelay(url)))
+  expect(relays.map(relay => relay.openSubs.size)).toEqual([2, 2, 2])
+
+  abort.abort('enough')
+  expect(relays.map(relay => relay.openSubs.size)).toEqual([0, 0, 0])
+  expect(closes).toEqual(Array(2).fill(urls.map(url => ({ url, reason: 'enough' }))))
+  expect(ownHandlerCalled).toBeTrue()
+})
+
+test('aborting while connecting closes the sockets', async () => {
+  const urls = relayURLs.slice(0, 3)
+  const abort = new AbortController()
+  let closes: { url: string; reason: string }[] = []
+  pool.subscribe(urls, { kinds: [1] }, { onevent() {}, onclose: c => (closes = c), abort: abort.signal })
+  const sockets = urls.map(url => (pool as any).relays.get(url).ws)
+  expect(sockets.map(ws => ws.readyState)).toEqual(Array(3).fill(MockWebSocketClient.CONNECTING))
+
+  abort.abort('enough')
+  await wait(50)
+  expect(closes).toEqual(urls.map(url => ({ url, reason: 'enough' })))
+  expect(sockets.map(ws => ws.readyState)).toEqual(Array(3).fill(MockWebSocketClient.CLOSED))
+  expect((pool as any).relays.size).toBe(0)
+})
+
+test('aborting while connecting leaves the connection to the others waiting for it', async () => {
+  const urls = relayURLs.slice(0, 3)
+  const abort = new AbortController()
+  let abortedCloses = 0
+  let otherCloses = 0
+  pool.subscribe(urls, { kinds: [1] }, { onevent() {}, onclose: () => abortedCloses++, abort: abort.signal })
+  abort.abort()
+  pool.subscribe(urls, { kinds: [2] }, { onevent() {}, onclose: () => otherCloses++ })
+  await wait(50)
+
+  expect(abortedCloses).toBe(1)
+  expect(otherCloses).toBe(0)
+  const relays = urls.map(url => (pool as any).relays.get(url))
+  expect(relays.map(relay => [...relay.openSubs.values()].map(sub => sub.filters))).toEqual(
+    Array(3).fill([[{ kinds: [2] }]]),
+  )
+})
+
+test('a signal that is already aborted opens nothing', async () => {
+  const [connected, unknown] = relayURLs
+  const relay = await pool.ensureRelay(connected)
+  const sent: string[] = []
+  relay.send = async message => void sent.push(message)
+
+  let closes: { url: string; reason: string }[] = []
+  pool.subscribe(
+    [connected, unknown],
+    { kinds: [1] },
+    { onevent() {}, onclose: c => (closes = c), abort: AbortSignal.abort('enough') },
+  )
+  let directReason = ''
+  relay.subscribe([{ kinds: [1] }], { onclose: r => (directReason = r), abort: AbortSignal.abort('enough') })
+  expect(directReason).toBe('')
+  await wait(50)
+
+  expect(closes.map(c => c.reason)).toEqual(['enough', 'enough'])
+  expect(directReason).toBe('enough')
+  expect(sent).toEqual([])
+  expect(relay.openSubs.size).toBe(0)
+  expect((pool as any).relays.has(unknown)).toBeFalse()
+})
