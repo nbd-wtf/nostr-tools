@@ -143,7 +143,8 @@ function describeError(err: any): string {
 export class BunkerSigner implements Signer {
   private params: BunkerSignerParams
   private pool: AbstractSimplePool
-  private subCloser: SubCloser | undefined
+  /** open subscriptions by generation. there is more than one while switchRelays() replaces the current one */
+  private subs: Map<number, SubCloser>
   private isOpen: boolean
   private serial: number
   private idPrefix: string
@@ -180,6 +181,7 @@ export class BunkerSigner implements Signer {
     this.idPrefix = Math.random().toString(36).substring(7)
     this.serial = 0
     this.subGeneration = 0
+    this.subs = new Map()
     this.listeners = {}
     this.waitingForAuth = {}
   }
@@ -283,7 +285,7 @@ export class BunkerSigner implements Signer {
     const convKey = this.conversationKey
     const generation = ++this.subGeneration
 
-    this.subCloser = this.pool.subscribe(
+    const sub = this.pool.subscribe(
       this.bp.relays,
       {
         kinds: [NostrConnect],
@@ -322,6 +324,9 @@ export class BunkerSigner implements Signer {
             return
           }
 
+          // the same auth_url can arrive again on another subscription after switchRelays()
+          if (result === 'auth_url' && error) return
+
           if (error !== undefined && error !== null) {
             this.rejectListener(id, new Error(error))
           } else if (result !== undefined && result !== null) {
@@ -331,12 +336,17 @@ export class BunkerSigner implements Signer {
           }
         },
         onclose: () => {
-          if (this.subGeneration === generation) this.subCloser = undefined
-          // the subscription this request was sent on is gone, so its answer will never arrive
-          this.rejectAll(new Error('nostr-tools/nip46: subscription to the remote signer was closed'), generation)
+          this.subs.delete(generation)
+          // an answer can arrive on the subscription its request was sent on or on a newer one,
+          // so only the requests that have neither anymore will never be answered
+          this.rejectAll(
+            new Error('nostr-tools/nip46: subscription to the remote signer was closed'),
+            Math.max(0, ...this.subs.keys()),
+          )
         },
       },
     )
+    this.subs.set(generation, sub)
     this.isOpen = true
   }
 
@@ -362,6 +372,17 @@ export class BunkerSigner implements Signer {
     if (handler.timeout) clearTimeout(handler.timeout)
     if (result instanceof Error) handler.reject(result)
     else handler.resolve(result)
+    this.closeReplacedSubs()
+  }
+
+  /** close the subscriptions replaced by switchRelays() that no pending request may be answered on */
+  private closeReplacedSubs() {
+    const oldest = Math.min(this.subGeneration, ...Object.values(this.listeners).map(l => l.generation))
+    for (const [generation, sub] of [...this.subs]) {
+      if (generation >= oldest) continue
+      this.subs.delete(generation)
+      sub.close()
+    }
   }
 
   private resolveListener(id: string, result: string) {
@@ -372,11 +393,10 @@ export class BunkerSigner implements Signer {
     this.finishRequest(id, error instanceof Error ? error : new Error(String(error)))
   }
 
-  /** reject every pending request, optionally only those sent on subscription `generation` */
-  private rejectAll(error: Error, generation?: number) {
-    for (const id of Object.keys(this.listeners)) {
-      if (generation !== undefined && this.listeners[id].generation !== generation) continue
-      this.rejectListener(id, error)
+  /** reject every pending request, optionally only those sent after subscription `generation` */
+  private rejectAll(error: Error, generation = 0) {
+    for (const [id, { generation: sentOn }] of Object.entries(this.listeners)) {
+      if (sentOn > generation) this.rejectListener(id, error)
     }
   }
 
@@ -388,13 +408,8 @@ export class BunkerSigner implements Signer {
       if (JSON.stringify([...relays].sort()) === JSON.stringify([...this.bp.relays].sort())) return false
 
       this.bp.relays = relays
-      let previousCloser = this.subCloser!
-      setTimeout(() => {
-        previousCloser.close()
-      }, 5000)
-
-      this.subCloser = undefined
       this.setupSubscription()
+      this.closeReplacedSubs()
       return true
     } catch {
       return false
@@ -405,13 +420,13 @@ export class BunkerSigner implements Signer {
   async close() {
     this.isOpen = false
     this.rejectAll(new Error('nostr-tools/nip46: signer was closed'))
-    this.subCloser?.close()
-    this.subCloser = undefined
+    this.subs.forEach(sub => sub.close())
+    this.subs.clear()
   }
 
   async sendRequest(method: string, params: string[]): Promise<string> {
     if (!this.isOpen) throw new Error('this signer is not open anymore, create a new one')
-    if (!this.subCloser) this.setupSubscription()
+    if (!this.subs.has(this.subGeneration)) this.setupSubscription()
 
     this.serial++
     const id = `${this.idPrefix}-${this.serial}`

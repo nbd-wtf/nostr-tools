@@ -42,9 +42,7 @@ function mockBunker(opts: { publish?: 'ok' | 'fail' } = {}) {
   const convKey = getConversationKey(clientSecretKey, bunkerPubkey)
 
   let respond: (req: Request) => Response = () => ({ result: 'ack' })
-  let deliver: (content: string) => void = () => {}
-  let closeSub: () => void = () => {}
-  let opened = 0
+  const subs: { open: boolean; deliver: (content: string) => void; close: () => void }[] = []
 
   const event = (content: string) =>
     ({
@@ -59,19 +57,27 @@ function mockBunker(opts: { publish?: 'ok' | 'fail' } = {}) {
 
   const pool = {
     subscribe(_relays: string[], _filter: any, handlers: any) {
-      opened++
-      deliver = (content: string) => {
-        const p = handlers.onevent(event(content))
-        if (p?.catch) p.catch(() => {})
+      const sub = {
+        open: true,
+        deliver(content: string) {
+          if (!sub.open) return
+          const p = handlers.onevent(event(content))
+          if (p?.catch) p.catch(() => {})
+        },
+        close() {
+          if (!sub.open) return
+          sub.open = false
+          handlers.onclose([{ url: 'wss://mock', reason: 'closed' }])
+        },
       }
-      closeSub = () => handlers.onclose([{ url: 'wss://mock', reason: 'closed' }])
-      return { close: closeSub }
+      subs.push(sub)
+      return { close: sub.close }
     },
     publish(_relays: string[], ev: any) {
       if (opts.publish === 'fail') return [Promise.reject(new Error('relay unreachable'))]
       const req: Request = JSON.parse(decrypt(ev.content, convKey))
       const res = respond(req)
-      if (res) deliver(encrypt(JSON.stringify({ id: req.id, ...res }), convKey))
+      if (res) subs[subs.length - 1].deliver(encrypt(JSON.stringify({ id: req.id, ...res }), convKey))
       return [Promise.resolve(ev.id)]
     },
   }
@@ -80,8 +86,10 @@ function mockBunker(opts: { publish?: 'ok' | 'fail' } = {}) {
     bunkerSecretKey,
     bunkerPubkey,
     pool: pool as any,
+    /** every subscription opened so far, oldest first */
+    subs,
     get opened() {
-      return opened
+      return subs.length
     },
     /** what the bunker answers to each request */
     setResponse(fn: (req: Request) => Response) {
@@ -89,10 +97,10 @@ function mockBunker(opts: { publish?: 'ok' | 'fail' } = {}) {
     },
     /** push a raw (possibly garbage) payload as if the bunker had sent it */
     send(content: string) {
-      deliver(content)
+      subs[subs.length - 1].deliver(content)
     },
     closeSub() {
-      closeSub()
+      subs[subs.length - 1].close()
     },
     signer(params: any = {}) {
       return BunkerSigner.fromBunker(
@@ -378,4 +386,92 @@ test('switchRelays ignores the order of the relays', async () => {
   expect(signer.bp.relays).toEqual(['wss://c.example.com'])
 
   await signer.close()
+})
+
+// a signer whose ping() was still unanswered when it switched relays
+async function switchWithPendingPing(params: any = {}) {
+  const bunker = mockBunker()
+  const signer = bunker.signer({ timeout: 0, ...params })
+  let id: string | undefined
+  bunker.setResponse(req => {
+    if (req.method === 'switch_relays') return { result: JSON.stringify(['wss://new.example.com']) }
+    id = req.id
+  })
+
+  const pending = signer.ping()
+  expect(await signer.switchRelays()).toEqual(true)
+
+  const convKey = getConversationKey(clientSecretKey, bunker.bunkerPubkey)
+  const [oldSub, newSub] = bunker.subs
+  return {
+    signer,
+    pending,
+    oldSub,
+    newSub,
+    answer: (res: Response) => encrypt(JSON.stringify({ id, ...res }), convKey),
+  }
+}
+
+test('switchRelays closes the previous subscription when no request is pending', async () => {
+  const bunker = mockBunker()
+  const signer = bunker.signer()
+  bunker.setResponse(() => ({ result: JSON.stringify(['wss://new.example.com']) }))
+
+  expect(await signer.switchRelays()).toEqual(true)
+  expect(bunker.subs.map(sub => sub.open)).toEqual([false, true])
+
+  await signer.close()
+})
+
+test('a request pending during switchRelays can be answered on the old or on the new relays', async () => {
+  for (const answeredOn of ['oldSub', 'newSub'] as const) {
+    const s = await switchWithPendingPing()
+    expect([s.oldSub.open, s.newSub.open]).toEqual([true, true])
+
+    s[answeredOn].deliver(s.answer({ result: 'pong' }))
+    await s.pending
+    expect([s.oldSub.open, s.newSub.open]).toEqual([false, true])
+
+    await s.signer.close()
+  }
+})
+
+test('a request pending during switchRelays is rejected only once no subscription is left', async () => {
+  for (const [first, last] of [
+    ['oldSub', 'newSub'],
+    ['newSub', 'oldSub'],
+  ] as const) {
+    const s = await switchWithPendingPing()
+    let settled = false
+    s.pending.catch(() => {}).then(() => (settled = true))
+
+    s[first].close()
+    await new Promise(resolve => setTimeout(resolve, 10))
+    expect(settled).toEqual(false)
+
+    s[last].close()
+    await expect(s.pending).rejects.toThrow(/subscription to the remote signer was closed/)
+  }
+})
+
+test('close() after switchRelays closes both subscriptions', async () => {
+  const s = await switchWithPendingPing()
+
+  await s.signer.close()
+  await expect(s.pending).rejects.toThrow(/signer was closed/)
+  expect([s.oldSub.open, s.newSub.open]).toEqual([false, false])
+})
+
+test('an auth_url received on both subscriptions calls onauth once and keeps the request pending', async () => {
+  const urls: string[] = []
+  const s = await switchWithPendingPing({ onauth: (url: string) => urls.push(url), authTimeout: 0 })
+
+  const authUrl = s.answer({ result: 'auth_url', error: 'https://auth.example.com' })
+  s.oldSub.deliver(authUrl)
+  s.newSub.deliver(authUrl)
+  expect(urls).toEqual(['https://auth.example.com'])
+
+  s.newSub.deliver(s.answer({ result: 'pong' }))
+  await s.pending
+  await s.signer.close()
 })
