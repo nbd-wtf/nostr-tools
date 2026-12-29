@@ -77,6 +77,8 @@ export class AbstractSimplePool {
       abort?: AbortSignal
     },
   ): Promise<AbstractRelay> {
+    if (params?.abort?.aborted) throw params.abort.reason
+
     url = normalizeURL(url)
 
     let relay = this.relays.get(url)
@@ -107,7 +109,8 @@ export class AbstractSimplePool {
         abort: params?.abort,
       })
     } catch (err) {
-      this.relays.delete(url)
+      // after an abort the relay may still be used by others, and it leaves the pool by itself when it isn't
+      if (!params?.abort?.aborted) this.relays.delete(url)
       throw err
     }
 

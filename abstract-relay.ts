@@ -52,6 +52,8 @@ export class AbstractRelay {
   private idleTimeoutHandle: ReturnType<typeof setTimeout> | undefined
 
   private connectionPromise: Promise<void> | undefined
+  private connectionTimeoutHandle: ReturnType<typeof setTimeout> | undefined
+  private connectionWaiters: number = 0
   private openCountRequests = new Map<string, CountResolver>()
   private openEventPublishes = new Map<string, EventPublishResolver>()
   private ws: RelayWebSocket | undefined
@@ -163,16 +165,39 @@ export class AbstractRelay {
   }
 
   public async connect(opts?: { timeout?: number; abort?: AbortSignal }): Promise<void> {
-    let connectionTimeoutHandle: ReturnType<typeof setTimeout> | undefined
+    const signal = opts?.abort
+    if (signal?.aborted) throw signal.reason
 
-    if (this.connectionPromise) return this.connectionPromise
+    const connection = this.connectionPromise || this.openConnection(opts?.timeout)
 
+    // the connection is shared, so aborting only ends the wait of the caller that gave the signal
+    let onabort = () => {}
+    const aborted = new Promise<never>((_, reject) => {
+      onabort = () => reject(signal!.reason)
+    })
+    signal?.addEventListener('abort', onabort)
+    this.connectionWaiters++
+    try {
+      await Promise.race([connection, aborted])
+    } finally {
+      signal?.removeEventListener('abort', onabort)
+      this.connectionWaiters--
+
+      const connecting = this.connectionPromise && !this._connected
+      if (signal?.aborted && connecting && this.connectionWaiters === 0 && this.openSubs.size === 0) {
+        clearTimeout(this.connectionTimeoutHandle)
+        this.close()
+      }
+    }
+  }
+
+  private openConnection(timeout?: number): Promise<void> {
     this.challenge = undefined
     this.authPromise = undefined
     this.skipReconnection = false
     this.connectionPromise = new Promise((resolve, reject) => {
-      if (opts?.timeout) {
-        connectionTimeoutHandle = setTimeout(() => {
+      if (timeout) {
+        this.connectionTimeoutHandle = setTimeout(() => {
           reject('connection timed out')
           this.connectionPromise = undefined
           // only give up on the initial connect; a slow reconnect
@@ -182,17 +207,13 @@ export class AbstractRelay {
           }
           this.ws?.close?.()
           this.handleHardClose('relay connection timed out')
-        }, opts.timeout)
-      }
-
-      if (opts?.abort) {
-        opts.abort.onabort = reject
+        }, timeout)
       }
 
       try {
         this.ws = new this._WebSocket(this.url)
       } catch (err) {
-        clearTimeout(connectionTimeoutHandle)
+        clearTimeout(this.connectionTimeoutHandle)
         reject(err)
         return
       }
@@ -202,7 +223,7 @@ export class AbstractRelay {
           clearTimeout(this.reconnectTimeoutHandle)
           this.reconnectTimeoutHandle = undefined
         }
-        clearTimeout(connectionTimeoutHandle)
+        clearTimeout(this.connectionTimeoutHandle)
         this._connected = true
 
         const isReconnection = this.reconnectAttempts > 0
@@ -247,7 +268,7 @@ export class AbstractRelay {
       }
 
       this.ws.onerror = () => {
-        clearTimeout(connectionTimeoutHandle)
+        clearTimeout(this.connectionTimeoutHandle)
         reject('connection failed')
         this.connectionPromise = undefined
         // only give up on the initial connect. a failed reconnect
@@ -261,7 +282,7 @@ export class AbstractRelay {
       }
 
       this.ws.onclose = ev => {
-        clearTimeout(connectionTimeoutHandle)
+        clearTimeout(this.connectionTimeoutHandle)
         reject((ev as any).message || 'websocket closed')
         this.handleHardClose('relay connection closed')
       }
@@ -445,11 +466,15 @@ export class AbstractRelay {
     }
 
     const sub = this.prepareSubscription(filters, params)
-    sub.fire()
-
-    if (params.abort) {
-      params.abort.onabort = () => sub.close(String(params.abort!.reason || '<aborted>'))
+    if (params.abort?.aborted) {
+      // it was never sent, so there is nothing to CLOSE. onclose must not run before we return
+      sub.closed = true
+      queueMicrotask(sub.onabort)
+      return sub
     }
+
+    sub.fire()
+    params.abort?.addEventListener('abort', sub.onabort)
 
     return sub
   }
@@ -646,6 +671,7 @@ export class Subscription {
 
   public eoseTimeout: number
   private eoseTimeoutHandle: ReturnType<typeof setTimeout> | undefined
+  private abort: AbortSignal | undefined
 
   constructor(relay: AbstractRelay, id: string, filters: Filter[], params: SubscriptionParams) {
     if (filters.length === 0) throw new Error("subscription can't be created with zero filters")
@@ -656,6 +682,7 @@ export class Subscription {
     this.alreadyHaveEvent = params.alreadyHaveEvent
     this.receivedEvent = params.receivedEvent
     this.eoseTimeout = params.eoseTimeout || relay.baseEoseTimeout
+    this.abort = params.abort
 
     this.oneose = params.oneose
     this.onclose = params.onclose
@@ -688,7 +715,10 @@ export class Subscription {
     this.oneose?.()
   }
 
+  public onabort: () => void = () => this.close(String(this.abort?.reason || '<aborted>'))
+
   public close(reason: string = 'closed by caller') {
+    this.abort?.removeEventListener('abort', this.onabort)
     if (!this.closed && this.relay.connected) {
       // if the connection was closed by the user calling .close() we will send a CLOSE message
       // otherwise this._open will be already set to false so we will skip this
