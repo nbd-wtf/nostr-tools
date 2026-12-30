@@ -670,3 +670,22 @@ test('subscribing on a relay whose connection closed closes the subscription, un
   expect(reason).toBe('relay connection closed')
   expect(unhandled).toEqual([])
 })
+
+test('closing a subscription before EOSE does not call oneose later', async () => {
+  const mockRelay = new MockRelay()
+  mockRelay.unresponsive = true
+  const relay = new Relay(mockRelay.url)
+  await relay.connect()
+
+  const calls: string[] = []
+  const sub = relay.subscribe([{ kinds: [1] }], {
+    eoseTimeout: 20,
+    oneose: () => calls.push('oneose'),
+    onclose: () => calls.push('onclose'),
+  })
+  sub.close()
+  await new Promise(resolve => setTimeout(resolve, 60))
+
+  expect(calls).toEqual(['onclose'])
+  relay.close()
+})
