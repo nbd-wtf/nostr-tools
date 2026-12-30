@@ -608,3 +608,34 @@ test('a signal that is already aborted opens nothing', async () => {
   expect(relay.openSubs.size).toBe(0)
   expect((pool as any).relays.has(unknown)).toBeFalse()
 })
+
+test('subscribeEose() waits for an auth that takes longer than maxWait', async () => {
+  const mockRelay = mockRelays[0]
+  mockRelay.authRequired = true
+  const sk = generateSecretKey()
+
+  const calls: string[] = []
+  await new Promise<void>(resolve => {
+    pool.subscribeEose(
+      [mockRelay.url],
+      { kinds: [1] },
+      {
+        maxWait: 50,
+        onauth: async evt => {
+          await wait(150)
+          calls.push('signed')
+          return finalizeEvent(evt, sk)
+        },
+        onevent: () => calls.push('onevent'),
+        onclose: () => {
+          calls.push('onclose')
+          resolve()
+        },
+      },
+    )
+  })
+
+  expect(calls[0]).toBe('signed')
+  expect(calls).toContain('onevent')
+  expect(calls.at(-1)).toBe('onclose')
+})

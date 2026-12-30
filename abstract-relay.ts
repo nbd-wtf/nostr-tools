@@ -700,7 +700,6 @@ export class Subscription {
   public fire() {
     this.relay.send('["REQ","' + this.id + '",' + JSON.stringify(this.filters).substring(1)).catch(() => {
       // send() fails only when the connection is already closed: this subscription never reached the relay
-      clearTimeout(this.eoseTimeoutHandle)
       this.close('relay connection closed')
     })
 
@@ -718,6 +717,7 @@ export class Subscription {
   public onabort: () => void = () => this.close(String(this.abort?.reason || '<aborted>'))
 
   public close(reason: string = 'closed by caller') {
+    clearTimeout(this.eoseTimeoutHandle)
     this.abort?.removeEventListener('abort', this.onabort)
     if (!this.closed && this.relay.connected) {
       // if the connection was closed by the user calling .close() we will send a CLOSE message
