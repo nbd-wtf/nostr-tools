@@ -1,11 +1,13 @@
-import { describe, test, expect } from 'bun:test'
-import fetch from 'node-fetch'
+import { afterAll, describe, test, expect } from 'bun:test'
+import nodeFetch from 'node-fetch'
 import { useFetchImplementation, fetchRelayInformation } from './nip11.ts'
+
+afterAll(() => useFetchImplementation(fetch))
 
 // TODO: replace with a mock
 describe('requesting relay as for NIP11', () => {
   test('testing a relay', async () => {
-    useFetchImplementation(fetch)
+    useFetchImplementation(nodeFetch)
 
     const info = await fetchRelayInformation('wss://nos.lol')
     expect(info.name).toEqual('nos.lol')
