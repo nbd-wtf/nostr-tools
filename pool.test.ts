@@ -224,10 +224,8 @@ test('get()', async () => {
 
 test('ping-pong timeout in pool', async () => {
   const mockRelay = mockRelays[0]
-  pool = new SimplePool({ enablePing: true })
+  pool = new SimplePool({ enablePing: true, pingFrequency: 50, pingTimeout: 50 })
   const relay = await pool.ensureRelay(mockRelay.url)
-  relay.pingTimeout = 50
-  relay.pingFrequency = 50
 
   let closed = false
   const closedPromise = new Promise<void>(resolve => {

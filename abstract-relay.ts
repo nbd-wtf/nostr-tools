@@ -17,6 +17,8 @@ export type AbstractRelayConstructorOptions = {
   enablePing?: boolean
   enableReconnect?: boolean
   idleTimeout?: number
+  pingFrequency?: number
+  pingTimeout?: number
 }
 
 export class SendingOnClosedConnection extends Error {
@@ -71,6 +73,8 @@ export class AbstractRelay {
     this.enablePing = opts.enablePing
     this.enableReconnect = opts.enableReconnect || false
     if (opts.idleTimeout) this.idleTimeout = opts.idleTimeout
+    if (opts.pingFrequency) this.pingFrequency = opts.pingFrequency
+    if (opts.pingTimeout) this.pingTimeout = opts.pingTimeout
   }
 
   static async connect(
