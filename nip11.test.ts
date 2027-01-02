@@ -1,21 +1,23 @@
 import { afterAll, describe, test, expect } from 'bun:test'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import nodeFetch from 'node-fetch'
 import { useFetchImplementation, fetchRelayInformation } from './nip11.ts'
 
 afterAll(() => useFetchImplementation(fetch))
 
-// TODO: replace with a mock
 describe('requesting relay as for NIP11', () => {
   test('testing a relay', async () => {
     useFetchImplementation(nodeFetch)
 
-    const info = await fetchRelayInformation('wss://nos.lol')
-    expect(info.name).toEqual('nos.lol')
-    expect(info.description).toContain('Generally accepts notes, except spammy ones.')
-    expect(info.supported_nips).toContain(1)
-    expect(info.supported_nips).toContain(11)
-    expect(info.supported_nips).toContain(70)
-    expect(info.software).toEqual('git+https://github.com/hoytech/strfry.git')
+    const http = createServer((_, res) => res.end(JSON.stringify({ name: 'local relay', supported_nips: [1, 11] })))
+    await new Promise<void>(resolve => http.listen(0, 'localhost', resolve))
+
+    const info = await fetchRelayInformation(`ws://localhost:${(http.address() as AddressInfo).port}`)
+    http.close()
+
+    expect(info.name).toEqual('local relay')
+    expect(info.supported_nips).toEqual([1, 11])
   })
 })
 
