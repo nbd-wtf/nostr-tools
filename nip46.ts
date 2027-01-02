@@ -146,6 +146,7 @@ export class BunkerSigner implements Signer {
   /** open subscriptions by generation. there is more than one while switchRelays() replaces the current one */
   private subs: Map<number, SubCloser>
   private isOpen: boolean
+  private reconnections: number
   private serial: number
   private idPrefix: string
   private subGeneration: number
@@ -181,6 +182,7 @@ export class BunkerSigner implements Signer {
     this.idPrefix = Math.random().toString(36).substring(7)
     this.serial = 0
     this.subGeneration = 0
+    this.reconnections = 0
     this.subs = new Map()
     this.listeners = {}
     this.waitingForAuth = {}
@@ -336,7 +338,7 @@ export class BunkerSigner implements Signer {
           }
         },
         onclose: () => {
-          this.subs.delete(generation)
+          if (!this.subs.delete(generation)) return
           // an answer can arrive on the subscription its request was sent on or on a newer one,
           // so only the requests that have neither anymore will never be answered
           this.rejectAll(
@@ -348,6 +350,15 @@ export class BunkerSigner implements Signer {
     )
     this.subs.set(generation, sub)
     this.isOpen = true
+  }
+
+  /** replace connections that look open but are dead */
+  private reconnect() {
+    this.reconnections++
+    this.subs.clear()
+    this.pool.destroy()
+    this.setupSubscription()
+    for (const listener of Object.values(this.listeners)) listener.generation = this.subGeneration
   }
 
   /** schedule a rejection of the request `id` if its answer doesn't arrive in `ms` milliseconds */
@@ -426,6 +437,19 @@ export class BunkerSigner implements Signer {
 
   async sendRequest(method: string, params: string[]): Promise<string> {
     if (!this.isOpen) throw new Error('this signer is not open anymore, create a new one')
+
+    return new Promise<string>((resolve, reject) => {
+      this.send(method, params, resolve, reject, !this.params.pool)
+    })
+  }
+
+  private send(
+    method: string,
+    params: string[],
+    resolve: (_: string) => void,
+    reject: (_: Error) => void,
+    canResend: boolean,
+  ) {
     if (!this.subs.has(this.subGeneration)) this.setupSubscription()
 
     this.serial++
@@ -444,19 +468,38 @@ export class BunkerSigner implements Signer {
       this.secretKey,
     )
 
-    return new Promise<string>((resolve, reject) => {
-      // setup callback listener
-      this.listeners[id] = { method, generation: this.subGeneration, timeout: undefined, resolve, reject }
-      this.waitingForAuth[id] = true
-      this.armTimeout(id, this.params.timeout ?? DEFAULT_TIMEOUT)
+    // setup callback listener
+    this.listeners[id] = { method, generation: this.subGeneration, timeout: undefined, resolve, reject }
+    this.waitingForAuth[id] = true
+    this.armTimeout(id, this.params.timeout ?? DEFAULT_TIMEOUT)
 
-      // publish the event
-      Promise.any(this.pool.publish(this.bp.relays, verifiedEvent)).catch((err: any) => {
-        this.rejectListener(
-          id,
-          new Error(`nostr-tools/nip46: failed to send "${method}" to any relay: ${describeError(err)}`),
-        )
-      })
+    // publish the event
+    const reconnections = this.reconnections
+    Promise.any(this.pool.publish(this.bp.relays, verifiedEvent)).catch((err: any) => {
+      const handler = this.listeners[id]
+      if (!handler) return
+
+      if (canResend) {
+        const timedOut = err?.errors?.some((e: any) => e?.message === 'publish timed out')
+        if (timedOut && reconnections === this.reconnections) this.reconnect()
+
+        if (reconnections !== this.reconnections) {
+          clearTimeout(handler.timeout)
+          delete this.listeners[id]
+          delete this.waitingForAuth[id]
+          try {
+            this.send(method, params, resolve, reject, false)
+          } catch (err) {
+            reject(err as Error)
+          }
+          return
+        }
+      }
+
+      this.rejectListener(
+        id,
+        new Error(`nostr-tools/nip46: failed to send "${method}" to any relay: ${describeError(err)}`),
+      )
     })
   }
 

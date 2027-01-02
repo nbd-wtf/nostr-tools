@@ -5,6 +5,9 @@ import { generateSecretKey, getPublicKey, finalizeEvent } from './pure.ts'
 import { getConversationKey, encrypt, decrypt } from './nip44.ts'
 import { NostrConnect } from './kinds.ts'
 import { EventTemplate } from './core.ts'
+import { Server } from 'mock-socket'
+import { SimplePool, useWebSocketImplementation } from './pool.ts'
+import { MockWebSocketClient } from './test-helpers.ts'
 
 const clientSecretKey = generateSecretKey()
 const clientPubkey = getPublicKey(clientSecretKey)
@@ -474,4 +477,97 @@ test('an auth_url received on both subscriptions calls onauth once and keeps the
   s.newSub.deliver(s.answer({ result: 'pong' }))
   await s.pending
   await s.signer.close()
+})
+
+function mockBunkerRelay(url: string) {
+  const bunkerSecretKey = generateSecretKey()
+  const bunkerPubkey = getPublicKey(bunkerSecretKey)
+  const convKey = getConversationKey(clientSecretKey, bunkerPubkey)
+  const state = { connections: 0, alive: 1, received: [] as string[] }
+  const answers: { [method: string]: () => void } = {}
+  let current: { conn: any; subId: string }
+
+  const server = new Server(url)
+  server.on('connection', (conn: any) => {
+    const n = ++state.connections
+    conn.on('message', (message: string) => {
+      if (n < state.alive) return
+      const [type, data] = JSON.parse(message)
+      if (type === 'REQ') {
+        current = { conn, subId: data }
+        conn.send(JSON.stringify(['EOSE', data]))
+      } else if (type === 'EVENT') {
+        const { id, method } = JSON.parse(decrypt(data.content, convKey))
+        state.received.push(method)
+        conn.send(JSON.stringify(['OK', data.id, true, '']))
+        answers[method] = () => {
+          const event = finalizeEvent(
+            {
+              kind: NostrConnect,
+              created_at: Math.floor(Date.now() / 1000),
+              tags: [['p', clientPubkey]],
+              content: encrypt(JSON.stringify({ id, result: method }), convKey),
+            },
+            bunkerSecretKey,
+          )
+          current.conn.send(JSON.stringify(['EVENT', current.subId, event]))
+        }
+        if (method !== 'slow') answers[method]()
+      }
+    })
+  })
+
+  return { state, answers, server, bp: { pubkey: bunkerPubkey, relays: [url], secret: null } }
+}
+
+test('requests sent on a dead connection are sent again on a new one', async () => {
+  useWebSocketImplementation(MockWebSocketClient)
+  const { state, answers, server, bp } = mockBunkerRelay('wss://dead.mock.bunker/')
+  const signer = BunkerSigner.fromBunker(clientSecretKey, bp)
+
+  expect(await signer.sendRequest('first', [])).toEqual('first')
+  const slow = signer.sendRequest('slow', [])
+  while (!answers.slow) await new Promise(resolve => setTimeout(resolve, 10))
+
+  state.alive = 2
+  const a = signer.sendRequest('a', [])
+  await new Promise(resolve => setTimeout(resolve, 500))
+  const b = signer.sendRequest('b', [])
+
+  expect(await Promise.all([a, b])).toEqual(['a', 'b'])
+  answers.slow()
+  expect(await slow).toEqual('slow')
+  expect(state.connections).toEqual(2)
+  expect(state.received.sort()).toEqual(['a', 'b', 'first', 'slow'])
+
+  await signer.close()
+  server.stop()
+})
+
+test('a request is sent again only once', async () => {
+  useWebSocketImplementation(MockWebSocketClient)
+  const { state, server, bp } = mockBunkerRelay('wss://very-dead.mock.bunker/')
+  state.alive = Infinity
+  const signer = BunkerSigner.fromBunker(clientSecretKey, bp)
+
+  await expect(signer.sendRequest('a', [])).rejects.toThrow(/publish timed out/)
+  expect(state.connections).toEqual(2)
+
+  await signer.close()
+  server.stop()
+})
+
+test('a pool given by the caller is never reconnected', async () => {
+  useWebSocketImplementation(MockWebSocketClient)
+  const { state, server, bp } = mockBunkerRelay('wss://shared.mock.bunker/')
+  state.alive = Infinity
+  const pool = new SimplePool()
+  const signer = BunkerSigner.fromBunker(clientSecretKey, bp, { pool })
+
+  await expect(signer.sendRequest('a', [])).rejects.toThrow(/publish timed out/)
+  expect(state.connections).toEqual(1)
+
+  await signer.close()
+  pool.destroy()
+  server.stop()
 })
